@@ -1,14 +1,20 @@
 """Branching end to end: edit & branch, continuing any branch, and retrying a tool call."""
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
+from imaginer.container import Container
 from imaginer.core.config import Settings
 from imaginer.core.ids import new_id
+from imaginer.domain.events import DoneEventData
+from imaginer.domain.models import MessageCreate
+from imaginer.main import create_app
 from tests.api.test_generation import _client_for, _of
 from tests.fakes.fake_llama import FakeLlama
 from tests.fakes.fake_sdcpp import FakeSdCpp
@@ -24,8 +30,16 @@ async def chat(chat_settings: Settings) -> AsyncIterator[httpx.AsyncClient]:
 
 
 @pytest.fixture
-async def studio(studio_settings: Settings) -> AsyncIterator[httpx.AsyncClient]:
-    async for client in _client_for(studio_settings):
+async def studio_app(studio_settings: Settings) -> AsyncIterator[FastAPI]:
+    app = create_app(studio_settings)
+    async with app.router.lifespan_context(app):
+        yield app
+
+
+@pytest.fixture
+async def studio(studio_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    transport = httpx.ASGITransport(app=studio_app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
 
 
@@ -185,6 +199,45 @@ async def _retry(client: httpx.AsyncClient, cid: str, message_id: str) -> list[E
     resp = await client.post(f"/v1/conversations/{cid}/messages/{message_id}/retry")
     assert resp.status_code == 200, resp.text
     return parse_sse(resp.text)
+
+
+@pytest.mark.parametrize("entrypoint", ["start", "retry"])
+async def test_cancel_before_turn_runs(
+    entrypoint: str,
+    studio_app: FastAPI,
+    studio: httpx.AsyncClient,
+    fake_llama: FakeLlama,
+    fake_sd: FakeSdCpp,
+) -> None:
+    container: Container = studio_app.state.container
+    if entrypoint == "retry":
+        cid = await _draw(studio, fake_llama)
+        _, _, original, _ = await _messages(studio, cid)
+        channel = await container.turn_runner.retry(cid, original["id"])
+    else:
+        cid = (await studio.post("/v1/conversations", json={})).json()["id"]
+        channel = await container.turn_runner.start(cid, MessageCreate(content="cancel this"))
+
+    # Nothing yields to the worker between launch and cancellation.
+    assert container.registry.leased("llama")
+    requests = len(fake_llama.requests), len(fake_sd.requests)
+    assert await container.turns.cancel(cid) is channel
+    assert channel.closed and container.turns.get(cid) is None
+    assert not container.registry.leased("llama")
+    async with asyncio.timeout(2):
+        events = [event async for event in channel.subscribe()]
+    assert [event.type for event in events] == (
+        ["message", "message", "done"] if entrypoint == "retry" else ["message", "done"]
+    )
+    terminal = events[-1].data
+    assert isinstance(terminal, DoneEventData) and terminal.finish_reason == "cancelled"
+    if entrypoint == "retry":
+        attempt = (await _messages(studio, cid))[-1]
+        assert terminal.message_ids == [attempt["id"]]
+        assert attempt["status"] == "complete"
+        assert json.loads(attempt["content_text"])["error"]["code"] == "cancelled"
+    assert (len(fake_llama.requests), len(fake_sd.requests)) == requests
+    assert (await _send(studio, cid, "try again"))[-1][2]["finish_reason"] == "stop"
 
 
 async def test_retry_runs_the_call_again_on_a_new_branch(

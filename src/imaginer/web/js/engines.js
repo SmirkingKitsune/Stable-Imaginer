@@ -7,10 +7,13 @@
 // config/<profile>.local.yaml, over the profile; API keys stay in the environment.
 
 import { api, readEvents } from './api.js';
+import { bindCardDrafts, createCardEditor } from './card-editor.js';
 import { announce, connectionStrip, modal, statusLine, toast } from './chrome.js';
-import { append, corners, h, icon, iconButton, clear } from './dom.js';
+import { append, corners, h, icon, iconButton, clear, keepFocus } from './dom.js';
+import { createEngineInstall } from './engine-install.js';
 import { clock, plural } from './format.js';
 import { hubDialog, looksLikeRef } from './hub.js';
+import { downloadAssignedTo, downloadJobs, isActiveDownload, watchDownloads } from './hub-downloads.js';
 import { lastPlace, loadBackends, loadModels, modelLibrary } from './store.js';
 
 const POLL_MS = 5000;
@@ -71,13 +74,16 @@ function stateLine(e) {
 
 export function enginesScreen({ name: wanted = null, navigate }) {
   let engines = [];
-  let downloads = []; // running Hugging Face downloads, shown against the settings they will set
+  let downloads = downloadJobs().filter(isActiveDownload);
   let current = wanted;
-  let logLines = [];
+  let logSelection = null;
   let logFilter = 'all';
-  let stream = null; // AbortController of the selected engine's event stream
   let poll = null;
   let gone = false;
+  const settings = new Map();
+  let settingsRevision = 0;
+  let refreshSequence = 0;
+  let appliedRefresh = 0;
 
   const status = statusLine();
   const meta = h('span.topbar-meta');
@@ -99,9 +105,12 @@ export function enginesScreen({ name: wanted = null, navigate }) {
   const el = h('div.screen.engines', header, strip.el, rail, main);
 
   let shownSig = null;
+  let shownEngine = null;
   let deferred = false;
 
   async function refresh({ probe = false } = {}) {
+    const sequence = ++refreshSequence;
+    const revision = settingsRevision;
     let next;
     try {
       next = await api.engines();
@@ -109,16 +118,24 @@ export function enginesScreen({ name: wanted = null, navigate }) {
       if (!gone && !engines.length) clear(main).append(h('div.notice', err.message));
       return;
     }
-    if (gone) return;
-    engines = next;
-    downloads = await api.hubDownloads().then((all) => all.filter((d) => d.state === 'running' || d.state === 'queued'), () => []);
-    if (gone) return;
+    if (gone || sequence < appliedRefresh) return;
+    appliedRefresh = sequence;
+    // A list response can contain settings from before a save finished.
+    const currentEngines = new Map(engines.map((engine) => [engine.name, engine]));
+    engines = next.map((engine) => (settings.get(engine.name)?.revision > revision
+      ? currentEngines.get(engine.name) ?? engine : engine));
     if (probe) loadBackends();
+    const previous = current;
     if (!current || !engines.some((e) => e.name === current)) {
       current = (engines.find((e) => e.launchable) ?? engines[0])?.name ?? null;
     }
-    // A poll that changes nothing leaves the view alone; one that does waits while a
-    // field is being edited, so typing is never lost.
+    followSelectedLog();
+    if (current !== previous) render();
+    else renderUpdate(probe);
+  }
+
+  function renderUpdate(probe = false) {
+    // Keep the actual input in place until the user finishes editing.
     const sig = signature();
     if (sig === shownSig && !probe) return;
     if (main.contains(document.activeElement) && document.activeElement.matches('input')) {
@@ -127,26 +144,44 @@ export function enginesScreen({ name: wanted = null, navigate }) {
     }
     render();
   }
+  function updateDownloads(changes, { initial }) {
+    const mine = changes.filter(({ job, previous }) => engines.some((engine) =>
+      downloadAssignedTo(job ?? previous, `${engine.name}.`)));
+    downloads = downloadJobs().filter(isActiveDownload);
+    if (!mine.length) return;
+    if (!initial && mine.some(({ job, previous }) => job?.state === 'succeeded' || (!job && isActiveDownload(previous)))) {
+      void refresh();
+    } else {
+      renderUpdate();
+    }
+  }
   /** What the view shows; downloads count in 5% steps, so progress doesn't redraw every poll. */
   function signature() {
-    const progress = downloads.map((d) => [d.id, d.state, Math.floor((20 * d.done_bytes) / (d.total_bytes || 1))]);
+    const progress = downloads.map((d) => [d.id, d.state, d.assign, Math.floor((20 * d.done_bytes) / (d.total_bytes || 1))]);
     return JSON.stringify([engines, current, logFilter, progress]);
   }
   main.addEventListener('focusout', () => setTimeout(() => {
-    if (deferred && !main.contains(document.activeElement)) { deferred = false; render(); }
+    if (!gone && deferred && !main.contains(document.activeElement)) render();
   }));
 
   function select(name) {
     if (name === current) return;
     current = name;
     history.replaceState(null, '', `#/engines/${name}`);
-    logLines = [];
+    followSelectedLog();
     render();
-    follow();
   }
 
   function render() {
+    const previous = settings.get(shownEngine);
+    if (previous) previous.redraw(draw);
+    else draw();
+  }
+
+  function draw() {
+    deferred = false;
     shownSig = signature();
+    shownEngine = current;
     const profile = engines[0]?.settings_file;
     meta.textContent = [profile && `saves to ${profile.split(/[\\/]/).slice(-2).join('/')}`, plural(engines.length, 'backend')]
       .filter(Boolean).join(' · ');
@@ -261,16 +296,20 @@ export function enginesScreen({ name: wanted = null, navigate }) {
       const input = h('input.seed-input.path-input', {
         type: 'text', value: f.path ?? '', placeholder: f.label ?? f.what, spellcheck: false, 'aria-label': `${f.flag} (${f.what})`,
         title: 'A path on this machine, or a Hugging Face URL or repo:QUANT to pick from',
-        onchange: () => {
-          const value = input.value.trim();
-          if (looksLikeRef(value)) {
-            input.value = f.path ?? '';
-            hubDialog(e, { ref: value, onChange: refresh });
-          } else if (e.model_card) saveCard(e, { components: { [f.key]: value || null } });
-          else save(e, { launch: { files: { [f.key]: value || null } } });
-        },
         onkeydown: (ev) => { if (ev.key === 'Enter') input.blur(); },
       });
+      if (e.model_card) {
+        input.addEventListener('change', () => {
+          const value = input.value.trim();
+          if (pickHubRef(e, value)) input.value = f.path ?? '';
+          else saveCard(e, { components: { [f.key]: value || null } });
+        });
+      } else {
+        bindSetting(e, `file:${f.key}`, input, (engine) => engine.files.find((file) => file.key === f.key)?.path, (draft) => {
+          const value = draft.trim();
+          return pickHubRef(e, value) ? null : { launch: { files: { [f.key]: value || null } } };
+        });
+      }
       const bad = !!(f.path && f.problem);
       const job = downloads.find((d) => d.assign.includes(`${e.name}.${f.key}`));
       grid.append(
@@ -298,20 +337,20 @@ export function enginesScreen({ name: wanted = null, navigate }) {
     const diffusers = e.type === 'diffusers';
     const flag = diffusers ? 'lora_dir' : '--lora-model-dir';
     const input = h('input.seed-input.path-input', {
-      type: 'text', value: l.path ?? '', placeholder: `not set · Hugging Face installs to ${l.default_path}`, spellcheck: false,
+      type: 'text', placeholder: `not set · Hugging Face installs to ${l.default_path}`, spellcheck: false,
       'aria-label': `${flag} (LoRA folder)`, title: 'A folder of LoRAs only, on this machine; made if it is not there yet',
-      onchange: () => {
-        const value = input.value.trim();
-        if (value === (l.path ?? '')) return;
-        save(e, diffusers ? { lora_dir: value } : { launch: { lora_model_dir: value } });
-      },
       onkeydown: (ev) => { if (ev.key === 'Enter') input.blur(); },
+    });
+    bindSetting(e, 'lora_dir', input, (engine) => engine.loras?.path, (draft) => {
+      const value = draft.trim();
+      return diffusers ? { lora_dir: value } : { launch: { lora_model_dir: value } };
     });
     const bad = !!(l.path && l.problem);
     const mode = l.apply_mode ?? '';
     const modes = !diffusers && h('div.tray-seg.small.lora-modes', LORA_MODES.map(([value, label, what]) => h('button.pick', {
       type: 'button', class: mode === value ? 'on' : '', 'aria-pressed': String(mode === value), title: what,
-      onclick: () => mode !== value && save(e, { launch: { lora_apply_mode: value } }),
+      onclick: () => save(e, (confirmed) => (confirmed.loras?.apply_mode ?? '') !== value
+        ? { launch: { lora_apply_mode: value } } : null),
     }, label)));
     const restart = !diffusers && l.path && !bad && loraFolderPending(e);
     const engine = diffusers ? 'Diffusers' : 'sd-server';
@@ -351,7 +390,7 @@ export function enginesScreen({ name: wanted = null, navigate }) {
    *  restarts one launched here). */
   function cardCell(e) {
     const lib = modelLibrary();
-    if (!lib) loadModels().then((loaded) => { if (loaded) render(); });
+    if (!lib) loadModels().then((loaded) => { if (loaded && !gone) renderUpdate(true); });
     const cards = lib?.items ?? [];
     const card = cards.find((c) => c.id === e.model_card);
     const running = e.process?.state === 'running' || e.process?.state === 'starting';
@@ -405,27 +444,15 @@ export function enginesScreen({ name: wanted = null, navigate }) {
     const edits = new Set((lib?.families ?? []).filter((f) => f.edit).map((f) => f.id));
     const choices = cards.filter((c) => c.id !== e.model_card && edits.has(c.family));
     const current = cards.find((c) => c.id === e.edit_card);
-    const pick = h('select.seed-input', {
-      'aria-label': 'Edit card',
-      onchange: async () => {
-        const id = pick.value;
-        if (id === (e.edit_card ?? '')) return;
-        const chosen = cards.find((c) => c.id === id);
-        try {
-          if (id) await api.useModel(id, { engine: e.name, role: 'edit' });
-          else await api.updateEngine(e.name, { edit_card: '' });
-          toast(id ? `${e.name} edits with ${chosen?.name ?? id}` : `${e.name} edits with its model card`);
-          loadModels();
-          loadBackends();
-          refresh();
-        } catch (err) {
-          toast(err.message, { error: true });
-          pick.value = e.edit_card ?? '';
-        }
-      },
-    }, h('option', { value: '' }, 'Its model card'),
-    choices.map((c) => h('option', { value: c.id, selected: c.id === e.edit_card, disabled: !c.ready },
-      `${c.name}${c.family_name ? ` · ${c.family_name}` : ''}${c.ready ? '' : ' (not ready)'}`)));
+    const pick = h('select.seed-input', { 'aria-label': 'Edit card' },
+      h('option', { value: '' }, 'Its model card'),
+      choices.map((c) => h('option', { value: c.id, disabled: !c.ready },
+        `${c.name}${c.family_name ? ` · ${c.family_name}` : ''}${c.ready ? '' : ' (not ready)'}`)));
+    bindSetting(e, 'edit-card', pick, (engine) => engine.edit_card, (value) => ({ edit_card: value }), {
+      event: 'change',
+      word: (id) => `${e.name} edits with ${id ? cards.find((c) => c.id === id)?.name ?? id : 'its model card'}`,
+    });
+    if (pick.selectedIndex < 0) pick.selectedIndex = 0;
     const state = e.loading ? `loading ${e.loading}…`
       : e.loaded === 'edit' ? `${current?.name ?? 'the edit card'} is loaded`
         : e.loaded === 'main' ? 'its model card is loaded' : null;
@@ -446,24 +473,26 @@ export function enginesScreen({ name: wanted = null, navigate }) {
       toast('Saved to its model card');
     } catch (err) {
       toast(err.message, { error: true });
-      render();
+      if (!gone) renderUpdate(true);
     }
+  }
+
+  function pickHubRef(e, value) {
+    if (!looksLikeRef(value)) return false;
+    hubDialog(e, { ref: value, onChange: refresh });
+    return true;
   }
 
   /** A Diffusers backend's model: a Hub repo id, or a local Diffusers folder. */
   function modelCell(e) {
     const input = h('input.seed-input.path-input', {
-      type: 'text', value: e.model_id ?? '', spellcheck: false, 'aria-label': 'Model (model_id)',
+      type: 'text', spellcheck: false, 'aria-label': 'Model (model_id)',
       placeholder: 'a Hugging Face repo id, or a Diffusers folder',
-      onchange: () => {
-        const value = input.value.trim();
-        if (!value) input.value = e.model_id ?? '';
-        else if (looksLikeRef(value)) {
-          input.value = e.model_id ?? '';
-          hubDialog(e, { ref: value, onChange: refresh });
-        } else save(e, { model_id: value });
-      },
       onkeydown: (ev) => { if (ev.key === 'Enter') input.blur(); },
+    });
+    bindSetting(e, 'model_id', input, (engine) => engine.model_id, (draft) => {
+      const value = draft.trim();
+      return value && !pickHubRef(e, value) ? { model_id: value } : null;
     });
     const job = downloads.find((d) => d.assign.includes(`${e.name}.model_id`));
     const folder = /^([A-Za-z]:[\\/]|[\\/]|~|\.)/.test(e.model_id ?? '');
@@ -498,12 +527,16 @@ export function enginesScreen({ name: wanted = null, navigate }) {
         h('span.tray-hint', 'Diffusers runs inside this server; no endpoint to manage.'));
     }
     const host = h('input.seed-input', {
-      type: 'text', value: e.host, 'aria-label': 'Host', spellcheck: false,
-      onchange: () => host.value.trim() && save(e, { host: host.value.trim() }),
+      type: 'text', 'aria-label': 'Host', spellcheck: false,
     });
     const port = h('input.seed-input', {
-      type: 'number', min: 1, max: 65535, value: String(e.port), 'aria-label': 'Port',
-      onchange: () => { const v = Number(port.value); if (v >= 1 && v <= 65535) save(e, { port: v }); },
+      type: 'number', min: 1, max: 65535, 'aria-label': 'Port',
+    });
+    bindSetting(e, 'host', host, (engine) => engine.host, (value) => value.trim() ? { host: value.trim() } : null);
+    bindSetting(e, 'port', port, (engine) => engine.port, (value) => {
+      const number = Number(value);
+      if (!Number.isInteger(number) || number < 1 || number > 65535) throw new Error('Enter a port from 1 to 65535.');
+      return { port: number };
     });
     const hint = e.api_key_env
       ? `API key from $${e.api_key_env}`
@@ -518,11 +551,11 @@ export function enginesScreen({ name: wanted = null, navigate }) {
     const declared = e.declared_capabilities;
     const live = new Set(e.capabilities);
     const picked = new Set(declared ?? all);
-    const toggle = (cap) => {
-      const next = new Set(picked);
+    const toggle = (cap) => save(e, (confirmed) => {
+      const next = new Set(confirmed.declared_capabilities ?? all);
       if (next.has(cap)) next.delete(cap); else next.add(cap);
-      save(e, { declared_capabilities: [...next] });
-    };
+      return { declared_capabilities: [...next] };
+    });
     const vision = e.files.find((f) => f.key === 'llm_vision');
     const hint = e.type === 'sdcpp'
       ? [vision && (vision.path ? 'edit and multi_ref need --llm_vision ✓' : 'edit and multi_ref need --llm_vision'),
@@ -567,7 +600,7 @@ export function enginesScreen({ name: wanted = null, navigate }) {
       onclick: () => { logFilter = key; render(); },
     }, text);
     const span = p?.started_at ? `last run · ${clock(p.started_at)}${p.exited_at ? ` → ${clock(p.exited_at)}` : ' → now'}` : 'not started yet';
-    paintLog(e);
+    paintLog();
     return h('div.engine-logcol',
       h('div.log-head',
         h('span.eyebrow', 'Startup log'), h('span.mono-meta', span), h('span.spacer'),
@@ -576,8 +609,9 @@ export function enginesScreen({ name: wanted = null, navigate }) {
       logFrame);
   }
 
-  function paintLog(e) {
+  function paintLog() {
     clear(logBox);
+    const logLines = logSelection?.lines ?? [];
     const lines = logFilter === 'errors' ? logLines.filter((l) => l.error) : logLines;
     if (!lines.length) {
       logBox.append(h('div.muted', logFilter === 'errors' ? 'No errors in this run.' : 'Start the engine to see its output here.'));
@@ -590,37 +624,43 @@ export function enginesScreen({ name: wanted = null, navigate }) {
     logBox.scrollTop = logBox.scrollHeight;
   }
 
-  async function loadLog() {
+  function stopFollowingLog() {
+    const previous = logSelection;
+    logSelection = null;
+    previous?.controller.abort();
+  }
+
+  function followSelectedLog() {
+    if (current === (logSelection?.name ?? null)) return;
+    stopFollowingLog();
     if (!current) return;
-    try {
-      logLines = await api.engineLog(current);
-    } catch {
-      logLines = [];
-    }
-    const e = engines.find((x) => x.name === current);
-    if (e?.launchable) paintLog(e);
+    logSelection = { name: current, lines: [], controller: new AbortController() };
+    void followLog(logSelection);
   }
 
   /** The selected engine's live output and state, while this screen is open. */
-  async function follow() {
-    stream?.abort();
-    if (!current) return;
-    const ctrl = new AbortController();
-    stream = ctrl;
-    const name = current;
+  async function followLog(selection) {
+    const { name, controller } = selection;
+    const { signal } = controller;
+    const stillSelected = () => logSelection === selection && !signal.aborted;
+    const lines = await api.engineLog(name, false, signal).catch(() => []);
+    if (!stillSelected()) return;
+    selection.lines = lines;
+    if (engines.find((engine) => engine.name === name)?.launchable) paintLog();
+
     // Every line of install output is an event; the screen shows only the step and outcome,
     // so it reloads when those change instead of once per line.
     let shownInstall = installKey(engines.find((x) => x.name === name)?.install);
-    await loadLog();
     try {
-      const resp = await api.engineEvents(name, ctrl.signal);
+      const resp = await api.engineEvents(name, signal);
+      if (!stillSelected()) return;
       await readEvents(resp, (type, _id, data) => {
-        if (ctrl.signal.aborted || name !== current) return;
+        if (!stillSelected()) return;
         if (type === 'line') {
-          logLines.push(data);
-          if (logLines.length > 2000) logLines.shift();
+          lines.push(data);
+          if (lines.length > 2000) lines.shift();
           const e = engines.find((x) => x.name === name);
-          if (e) paintLog(e);
+          if (e?.launchable) paintLog();
         } else if (type === 'state') {
           refresh();
           if (data === 'exited') announce(`${name} exited`);
@@ -637,24 +677,72 @@ export function enginesScreen({ name: wanted = null, navigate }) {
 
   // --- actions -------------------------------------------------------------------------------
 
-  async function save(e, patch) {
-    try {
-      const updated = await api.updateEngine(e.name, patch);
-      engines = engines.map((x) => (x.name === e.name ? updated : x));
-      render();
-      loadBackends();
-      toast(updated.settings_file ? `Saved to ${updated.settings_file.split(/[\\/]/).slice(-2).join('/')}` : 'Applied until the server restarts');
-    } catch (err) {
-      toast(err.message, { error: true });
-      render();
-    }
+  const confirmedEngine = (e) => engines.find((engine) => engine.name === e.name) ?? e;
+
+  function bindSetting(e, field, input, read, prepare, options = {}) {
+    return settingsFor(e).bindDraft(input, () => read(confirmedEngine(e)), prepare, { ...options, field });
   }
 
+  function settingsFor(e) {
+    const { name } = e;
+    const existing = settings.get(name);
+    if (existing) return existing;
+
+    const editor = createCardEditor();
+    const isActive = () => !gone && current === name;
+    async function write(patch) {
+      if (!patch) return null;
+      let updated;
+      if (patch.edit_card) {
+        await api.useModel(patch.edit_card, { engine: name, role: 'edit' });
+        // Model use returns the card. Read the engine to confirm its new settings.
+        updated = await api.engine(name);
+      } else {
+        updated = await api.updateEngine(name, patch);
+      }
+      owner.revision = ++settingsRevision;
+      engines = engines.map((engine) => (engine.name === name ? updated : engine));
+      if (Object.hasOwn(patch, 'edit_card')) loadModels();
+      return updated;
+    }
+    async function finishSave(request, { retry, word } = {}) {
+      try {
+        const updated = await request;
+        if (!updated) return;
+        if (!gone) renderUpdate();
+        loadBackends();
+        if (isActive()) toast(word ?? (updated.settings_file
+          ? `Saved to ${updated.settings_file.split(/[\\/]/).slice(-2).join('/')}` : 'Applied until the server restarts'));
+      } catch (err) {
+        if (isActive()) toast(err.message, {
+          error: true, action: retry?.available() ? { label: 'Retry', onclick: retry.run } : null,
+        });
+      }
+    }
+    const owner = {
+      ...bindCardDrafts(editor, { isActive, write, finishSave }),
+      revision: 0,
+      update(patch) {
+        return editor.run(() => write(typeof patch === 'function' ? patch(confirmedEngine(e)) : patch));
+      },
+      save(patch) {
+        return finishSave(owner.update(patch));
+      },
+    };
+    settings.set(name, owner);
+    return owner;
+  }
+
+  const save = (e, patch) => settingsFor(e).save(patch);
+
   async function act(call, word) {
+    const revision = settingsRevision;
     try {
       const updated = await call();
-      engines = engines.map((x) => (x.name === updated.name ? updated : x));
-      render();
+      if (!gone && !(settings.get(updated.name)?.revision > revision)) {
+        engines = engines.map((x) => (x.name === updated.name ? updated : x));
+        renderUpdate();
+      }
       announce(`${word} ${updated.name}`);
       setTimeout(() => { refresh(); loadBackends(); }, 1500);
     } catch (err) {
@@ -693,7 +781,8 @@ export function enginesScreen({ name: wanted = null, navigate }) {
     navigator.clipboard?.writeText(text).then(() => toast('Command copied'), () => toast(text));
   }
 
-  refresh().then(follow);
+  void refresh();
+  const stopWatching = watchDownloads(updateDownloads);
   poll = setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
 
   return {
@@ -705,7 +794,8 @@ export function enginesScreen({ name: wanted = null, navigate }) {
     destroy() {
       gone = true;
       clearInterval(poll);
-      stream?.abort();
+      stopWatching();
+      stopFollowingLog();
       status.destroy();
       strip.destroy();
     },
@@ -719,70 +809,93 @@ const quote = (arg) => (/[\s"]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : ar
 /** Plan, then follow an install of e's runtime. onChange refreshes whoever opened it. */
 export function installDialog(e, onChange = () => {}, { force = false } = {}) {
   const exe = EXE[e.type] ?? e.type;
-  const req = { method: 'auto', accelerator: '', version: 'latest', force };
-  let plan = null;
-  let job = e.install?.state === 'running' ? e.install : null;
-  let ctrl = null;
-  let box;
-  const layer = modal((close) => {
-    box = h('div.dialog.blueprint.install-dialog', { role: 'dialog', 'aria-modal': 'true', 'aria-label': `Install ${exe}` });
-    box.close = () => { ctrl?.abort(); close(); onChange(); };
-    return box;
-  }, { onDismiss: () => { ctrl?.abort(); onChange(); } });
+  const workflow = createEngineInstall(e, {
+    force,
+    onChange: render,
+    onError: (error) => toast(error.message, { error: true }),
+    onTerminal: (job) => { announce(`Install ${job.state}`); onChange(); },
+    onRefresh: onChange,
+  });
+  const layer = modal(() => h('div.dialog.blueprint.install-dialog', {
+    role: 'dialog', 'aria-modal': 'true', 'aria-label': `Install ${exe}`,
+  }), { onDismiss: workflow.close });
+  const box = layer.el;
+  const close = () => { layer.close(); workflow.close(); };
+  let drawPlan;
 
   function render() {
-    clear(box).append(...corners());
-    if (job) renderJob();
-    else renderPlan();
+    const state = workflow.state;
+    if (state.job) {
+      clear(box).append(...corners());
+      renderJob(state.job, state.cancelling);
+    } else {
+      drawPlan ??= buildPlan();
+      drawPlan(state);
+    }
   }
 
-  function seg(options, value, pickFn) {
-    return h('div.tray-seg', options.map(([key, text]) => h('button.pick', {
-      type: 'button', class: value === key ? 'on' : '', 'aria-pressed': String(value === key), onclick: () => pickFn(key),
-    }, text)));
-  }
-
-  function renderPlan() {
-    const hw = plan?.hardware;
-    const accel = req.accelerator || hw?.accelerator || '';
-    const accels = [...new Set([hw?.accelerator, 'cuda', 'vulkan', 'cpu'].filter((a) => a && (hw?.accelerators ?? []).includes(a)))];
-    const detected = hw
-      ? [hw.gpu ?? (hw.accelerator ?? 'cpu').toUpperCase(), hw.cuda_arch && `sm_${hw.cuda_arch}`].filter(Boolean).join(' · ')
-      : 'detecting…';
-    const steps = [];
-    (plan?.attempts ?? []).forEach((a, i) => {
-      if (i > 0) steps.push(h('span.tray-hint', `if that fails: ${a.attempt} (${a.method}, ${a.accelerator})`));
-      else a.steps.forEach((label, n) => steps.push(h('div.lin-row', h('span.lin-thumb.arrow.pending.step-n', String(n + 1)), h('span', label))));
-    });
+  function buildPlan() {
+    function drawOptions(group, key, choices, selected, disabled) {
+      keepFocus(group, () => group.replaceChildren(...choices.map(([value, text]) => h('button.pick', {
+        type: 'button', class: selected === value ? 'on' : '', 'aria-pressed': String(selected === value),
+        dataset: { key: value }, disabled, onclick: () => workflow.setOption(key, value),
+      }, text))));
+    }
+    const methods = h('div.tray-seg');
+    const accelerators = h('div.tray-seg');
+    const hardwareName = h('span.cell-big');
+    const driver = h('span.tray-hint');
     const tag = h('input.seed-input', {
-      type: 'text', value: req.version, 'aria-label': 'Release tag or git ref', spellcheck: false,
-      onchange: () => { req.version = tag.value.trim() || 'latest'; load(); },
+      type: 'text', 'aria-label': 'Release tag or git ref', spellcheck: false,
+      oninput: () => workflow.setOption('version', tag.value),
     });
+    const tagHint = h('span.tray-hint');
+    const plan = h('div.install-steps');
+    const install = h('button.btn.btn-primary', { type: 'button', onclick: workflow.start }, e.runtime?.installed ? 'Reinstall' : 'Install');
     box.append(
+      ...corners(),
       h('div.dialog-head', h('span.eyebrow.accent', `${e.name} · ${e.runtime?.installed ? `installed ${e.runtime.version}` : 'not installed'}`),
         h('div.dialog-title', `${e.runtime?.installed ? 'Reinstall' : 'Install'} ${exe}`)),
       h('div.cell-grid',
-        h('div.tray-cell', h('span.eyebrow', 'Method'),
-          seg([['auto', 'Auto'], ['release', 'Release'], ['source', 'Source']], req.method, (m) => { req.method = m; load(); })),
-        h('div.tray-cell', h('span.eyebrow', 'Accelerator'),
-          accels.length ? seg(accels.map((a) => [a, a === 'cuda' ? 'CUDA' : a === 'cpu' ? 'CPU' : a[0].toUpperCase() + a.slice(1)]), accel, (a) => { req.accelerator = a; load(); })
-            : h('span.tray-hint', 'detecting…')),
-        h('div.tray-cell', h('span.eyebrow', 'This machine'), h('span.cell-big', detected),
-          h('span.tray-hint', !hw ? '' : hw.driver_cuda ? `driver CUDA ${hw.driver_cuda}`
-            : hw.gpu ? 'driver CUDA version not reported' : 'no NVIDIA GPU found')),
-        h('div.tray-cell', h('span.eyebrow', 'Tag'), h('label.seed-field', tag),
-          h('span.tray-hint', req.version === 'latest' ? 'the newest release, resolved when installing' : 'a release tag or a git ref'))),
-      h('div.install-steps',
+        h('div.tray-cell', h('span.eyebrow', 'Method'), methods),
+        h('div.tray-cell', h('span.eyebrow', 'Accelerator'), accelerators),
+        h('div.tray-cell', h('span.eyebrow', 'This machine'), hardwareName, driver),
+        h('div.tray-cell', h('span.eyebrow', 'Tag'), h('label.seed-field', tag), tagHint)),
+      plan,
+      h('div.dialog-actions', h('button.btn.btn-secondary', { type: 'button', onclick: close }, 'Cancel'), install));
+
+    return ({ options, hardware: hw, preview, planFailed, starting, canInstall }) => {
+      drawOptions(methods, 'method', [['auto', 'Auto'], ['release', 'Release'], ['source', 'Source']], options.method, starting);
+      const accels = [...new Set([hw?.accelerator, 'cuda', 'vulkan', 'cpu'].filter((a) => a && (hw?.accelerators ?? []).includes(a)))];
+      const accelChoices = accels.map((a) => [a, ['cuda', 'cpu'].includes(a) ? a.toUpperCase() : a[0].toUpperCase() + a.slice(1)]);
+      if (accelChoices.length) drawOptions(accelerators, 'accelerator', accelChoices, options.accelerator, starting);
+      else accelerators.replaceChildren(h('span.tray-hint', 'detecting…'));
+      hardwareName.textContent = hw
+        ? [hw.gpu ?? (hw.accelerator ?? 'cpu').toUpperCase(), hw.cuda_arch && `sm_${hw.cuda_arch}`].filter(Boolean).join(' · ')
+        : 'detecting…';
+      driver.textContent = !hw ? '' : hw.driver_cuda ? `driver CUDA ${hw.driver_cuda}`
+        : hw.gpu ? 'driver CUDA version not reported' : 'no NVIDIA GPU found';
+      if (tag.value !== options.version) tag.value = options.version;
+      tag.readOnly = starting;
+      tagHint.textContent = (options.version.trim() || 'latest') === 'latest'
+        ? 'the newest release, resolved when installing' : 'a release tag or a git ref';
+
+      const steps = [];
+      (preview?.attempts ?? []).forEach((a, i) => {
+        if (i > 0) steps.push(h('span.tray-hint', `if that fails: ${a.attempt} (${a.method}, ${a.accelerator})`));
+        else a.steps.forEach((label, n) => steps.push(h('div.lin-row', h('span.lin-thumb.arrow.pending.step-n', String(n + 1)), h('span', label))));
+      });
+      append(clear(plan), [
         h('span.eyebrow', 'Plan · nothing is downloaded yet'),
-        plan?.directory && h('span.tray-hint.wrap', `Installs on this machine, into ${plan.directory}.`),
-        plan ? steps : h('span.tray-hint', 'Working out the plan…'),
-        h('span.tray-hint', 'Auto falls back to a source build, then CPU. Any fallback is reported before activating.')),
-      h('div.dialog-actions',
-        h('button.btn.btn-secondary', { type: 'button', onclick: () => box.close() }, 'Cancel'),
-        h('button.btn.btn-primary', { type: 'button', disabled: !plan?.attempts?.length, onclick: start }, e.runtime?.installed ? 'Reinstall' : 'Install')));
+        preview?.directory && h('span.tray-hint.wrap', `Installs on this machine, into ${preview.directory}.`),
+        preview ? steps : h('span.tray-hint', planFailed ? 'Could not load the plan.' : 'Working out the plan…'),
+        h('span.tray-hint', 'Auto falls back to a source build, then CPU. Any fallback is reported before activating.'),
+      ]);
+      install.disabled = !canInstall;
+    };
   }
 
-  function renderJob() {
+  function renderJob(job, cancelling) {
     const done = job.state !== 'running';
     const pct = job.fraction >= 0 ? Math.round(job.fraction * 100) : null;
     const rows = [];
@@ -810,101 +923,24 @@ export function installDialog(e, onChange = () => {}, { force = false } = {}) {
       job.warning && h('div.tool-error', h('span', job.warning)),
       h('div.reason-box.install-output', (job.output ?? []).slice(-6).join('\n') || 'starting…'),
       h('div.dialog-actions', done
-        ? h('button.btn.btn-primary', { type: 'button', onclick: () => box.close() }, 'Close')
+        ? h('button.btn.btn-primary', { type: 'button', onclick: close }, 'Close')
         : [
-          h('button.btn.btn-secondary', { type: 'button', onclick: cancel }, 'Cancel install'),
-          h('button.btn.btn-secondary', { type: 'button', onclick: () => box.close() }, 'Run in background'),
+          h('button.btn.btn-secondary', { type: 'button', disabled: cancelling, onclick: workflow.cancel }, 'Cancel install'),
+          h('button.btn.btn-secondary', { type: 'button', onclick: close }, 'Run in background'),
         ]),
     ]);
   }
 
-  async function load() {
-    render();
-    try {
-      plan = await api.installPlan(e.name, req);
-      if (!req.accelerator && plan.hardware?.accelerator) req.accelerator = plan.hardware.accelerator;
-    } catch (err) {
-      plan = { attempts: [], hardware: plan?.hardware };
-      toast(err.message, { error: true });
-    }
-    if (!job) render();
-  }
-
-  async function start() {
-    try {
-      const updated = await api.install(e.name, req);
-      job = updated.install;
-      render();
-      followJob();
-    } catch (err) {
-      toast(err.message, { error: true });
-    }
-  }
-
-  async function cancel() {
-    try {
-      job = (await api.cancelInstall(e.name)).install ?? job;
-      render();
-    } catch (err) {
-      toast(err.message, { error: true });
-    }
-  }
-
-  async function followJob() {
-    ctrl?.abort();
-    ctrl = new AbortController();
-    const mine = ctrl;
-    try {
-      const resp = await api.engineEvents(e.name, mine.signal);
-      await readEvents(resp, (type, _id, data) => {
-        if (type !== 'install' || mine.signal.aborted) return;
-        job = data;
-        if (box.isConnected) render();
-        if (data.state !== 'running') {
-          announce(`Install ${data.state}`);
-          onChange();
-          mine.abort();
-        }
-      });
-    } catch {
-      // Closed or aborted.
-    }
-  }
-
-  if (job) {
-    render();
-    followJob();
-  } else load();
-  return layer;
+  workflow.open();
+  return { ...layer, close };
 }
 
 // --- the status line's popover (design 1d) ---------------------------------------------------
 
 /** Under the status line: the default engines, with Start and Log for local ones. */
-export async function enginePopover(anchor) {
-  let list;
-  try {
-    list = await api.engines();
-  } catch (err) {
-    toast(err.message, { error: true });
-    return;
-  }
+export function enginePopover(anchor, list, close) {
   const shown = list.filter((e) => e.default_for.length);
   const rect = anchor.getBoundingClientRect();
-  anchor.setAttribute('aria-expanded', 'true');
-  anchor.classList.add('open');
-  const close = ({ restore = true } = {}) => {
-    sheet.remove();
-    anchor.setAttribute('aria-expanded', 'false');
-    anchor.classList.remove('open');
-    document.removeEventListener('pointerdown', outside, true);
-    document.removeEventListener('keydown', onKey, true);
-    window.removeEventListener('hashchange', onRoute);
-    if (restore && anchor.isConnected) anchor.focus();
-  };
-  const onRoute = () => close({ restore: false });
-  const outside = (ev) => { if (!sheet.contains(ev.target) && !anchor.contains(ev.target)) close({ restore: false }); };
-  const onKey = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); close(); } };
   const go = (hash) => { close({ restore: false }); location.hash = hash; };
   const rows = shown.map((e) => {
     // Something already answers on its port (started elsewhere): nothing to start.
@@ -934,7 +970,7 @@ export async function enginePopover(anchor) {
         }, icon('play', 12), 'Start'),
         e.process && h('button.mini', { type: 'button', onclick: () => go(`#/engines/${e.name}`) }, icon('fileText', 13), 'Log')));
   });
-  const sheet = h('div.menu.blueprint.engine-pop', {
+  return h('div.menu.blueprint.engine-pop', {
     role: 'dialog', 'aria-label': 'Engines',
     style: { top: `${rect.bottom + 8}px`, right: `${Math.max(8, window.innerWidth - rect.right)}px` },
   },
@@ -952,9 +988,4 @@ export async function enginePopover(anchor) {
     icon('image', 15), 'Artifact library', h('span.spacer'), icon('arrowRight', 15)),
   h('button.menu-item.pop-settings', { type: 'button', onclick: () => go('#/links') },
     icon('link', 15), 'Linked instances', h('span.spacer'), icon('arrowRight', 15)));
-  document.body.append(sheet);
-  setTimeout(() => document.addEventListener('pointerdown', outside, true));
-  document.addEventListener('keydown', onKey, true);
-  window.addEventListener('hashchange', onRoute);
-  sheet.querySelector('button')?.focus();
 }

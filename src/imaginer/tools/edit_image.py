@@ -51,7 +51,6 @@ class EditImageArgs(ImageOptions):
     )
     prompt: str = Field(
         min_length=1,
-        max_length=4000,
         description=(
             "What to change, as an instruction: e.g. 'replace the sky with a stormy sunset', "
             "'put the hat from image 2 on the cat in image 1', 'remove the background'."

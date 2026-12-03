@@ -1,9 +1,12 @@
 // Pieces every screen shares: the brand, the engine status line, dialogs and menus.
 
+import { api } from './api.js';
 import { append, corners, h, icon, clear } from './dom.js';
 import { agentById, backendWork, connection, defaultBackend, offline, on, reconnectNow } from './store.js';
 
 export const brand = () => h('a.brand', { href: '#/' }, h('span.brand-mark'), 'Stable-Imaginer');
+
+let activeEnginePopover = null;
 
 /**
  * "● chat · qwen3-vl-8b  ● image · sdcpp". Each dot says what its engine is doing: filled
@@ -15,7 +18,7 @@ export function statusLine({ short = false } = {}) {
   // A button: it opens the engine popover (design 1d).
   const el = h('button.status-line.status-btn', {
     type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', title: 'Engines',
-    onclick: () => import('./engines.js').then((m) => m.enginePopover(el)),
+    onclick: () => toggleEnginePopover(el),
   });
   // Built once and updated in place: job progress re-renders often, and rebuilding the dot
   // would restart its animation.
@@ -44,7 +47,67 @@ export function statusLine({ short = false } = {}) {
   };
   render();
   const offs = [on('backends', render), on('turns', render)];
-  return { el, destroy: () => offs.forEach((off) => off()) };
+  return {
+    el,
+    destroy() {
+      if (activeEnginePopover?.anchor === el) activeEnginePopover.close({ restore: false });
+      offs.forEach((off) => off());
+    },
+  };
+}
+
+async function toggleEnginePopover(anchor) {
+  if (activeEnginePopover?.anchor === anchor) {
+    activeEnginePopover.close();
+    return;
+  }
+  activeEnginePopover?.close({ restore: false });
+
+  const controller = new AbortController();
+  const { signal } = controller;
+  const hash = location.hash;
+  const opening = { anchor, close };
+  let sheet = null;
+  activeEnginePopover = opening;
+  const isCurrent = () => activeEnginePopover === opening && anchor.isConnected && location.hash === hash;
+
+  function close({ restore = true } = {}) {
+    if (activeEnginePopover !== opening) return;
+    activeEnginePopover = null;
+    controller.abort();
+    sheet?.remove();
+    anchor.setAttribute('aria-expanded', 'false');
+    anchor.classList.remove('open');
+    if (restore && anchor.isConnected && location.hash === hash) anchor.focus();
+  }
+
+  document.addEventListener('pointerdown', (event) => {
+    if (!sheet?.contains(event.target) && !anchor.contains(event.target)) close({ restore: false });
+  }, { capture: true, signal });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    close();
+  }, { capture: true, signal });
+  window.addEventListener('hashchange', () => {
+    if (location.hash !== hash) close({ restore: false });
+  }, { signal });
+
+  try {
+    const [{ enginePopover }, list] = await Promise.all([import('./engines.js'), api.engines(signal)]);
+    if (!isCurrent()) {
+      close({ restore: false });
+      return;
+    }
+    sheet = enginePopover(anchor, list, close);
+    anchor.setAttribute('aria-expanded', 'true');
+    anchor.classList.add('open');
+    document.body.append(sheet);
+    sheet.querySelector('button')?.focus();
+  } catch (error) {
+    if (isCurrent()) toast(error.message, { error: true });
+    close({ restore: false });
+  }
 }
 
 /** The status dot's class and its words for backend `b`, given what it is doing for a turn. */

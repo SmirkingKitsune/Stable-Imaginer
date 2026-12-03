@@ -159,12 +159,13 @@ async def test_exact_size_steps_cfg_and_negative_from_the_user(
         FakeLlama.text("Done."),
     )
     cid = (await studio.post("/v1/conversations", json={})).json()["id"]
+    negative = "extra lettering, " * 130 + "watermarks"
     options = {
         "width": 640,
         "height": 480,
         "steps": 8,
         "cfg_scale": 4.5,
-        "negative_prompt": "text",
+        "negative_prompt": negative,
     }
     resp = await studio.post(
         f"/v1/conversations/{cid}/messages",
@@ -175,7 +176,7 @@ async def test_exact_size_steps_cfg_and_negative_from_the_user(
     assert (body["width"], body["height"]) == (640, 480)
     assert body["sample_params"]["sample_steps"] == 8
     assert body["sample_params"]["guidance"] == {"txt_cfg": 4.5}
-    assert body["negative_prompt"] == "text"
+    assert body["negative_prompt"] == negative
     (job,) = (await studio.get(f"/v1/conversations/{cid}/jobs")).json()["items"]
     assert job["params"]["requested"]["steps"] == 8
     assert "aspect_ratio" not in job["params"]["requested"]

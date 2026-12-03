@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
-from imaginer.backends.base import ChatRequest, LLMBackend
+from imaginer.backends.base import ChatRequest, LLMBackend, closing_chat_stream
 from imaginer.core.config import ImagePreset
 from imaginer.core.logging import get_logger
 from imaginer.db import models as orm
@@ -131,8 +131,9 @@ class QualityChecker:
                 params={"response_format": _RESPONSE_FORMAT, "temperature": 0.2},
             )
             assembler = MessageAssembler()
-            async for delta in backend.chat_stream(request):
-                assembler.add(delta)
+            async with closing_chat_stream(backend, request) as stream:
+                async for delta in stream:
+                    assembler.add(delta)
             if assembler.finish_reason is None:
                 raise EngineInterruptedError(
                     f"{backend.name} stopped before finishing the check", backend=backend.name
@@ -234,10 +235,10 @@ def _normalized(
         return Review(status="passed", issues=issues)
     changes: dict[str, Any] = {}
     if not subject.raw:
-        prompt = (verdict.prompt or "").strip()[:4000]
+        prompt = (verdict.prompt or "").strip()
         if prompt and prompt != requested.get("prompt"):
             changes["prompt"] = prompt
-        negative = (verdict.negative_prompt or "").strip()[:2000]
+        negative = (verdict.negative_prompt or "").strip()
         unpinned = "negative_prompt" not in subject.pinned
         if negative and unpinned and negative != resolved.get("negative_prompt"):
             changes["negative_prompt"] = negative

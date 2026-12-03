@@ -24,7 +24,7 @@ import contextlib
 import os
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -45,6 +45,7 @@ from imaginer.core.config import (
     LlamaCppBackendConfig,
     SdCppBackendConfig,
     Settings,
+    is_loopback_host,
     local_overrides_path,
     merge_mappings,
     resolve_profile_path,
@@ -54,8 +55,10 @@ from imaginer.domain import models as dto
 from imaginer.domain.enums import BackendStatus
 from imaginer.domain.errors import (
     ConflictError,
+    EngineCrashedError,
     EngineTimeoutError,
     EngineUnavailableError,
+    ImaginerError,
     InvalidRequestError,
     NotFoundError,
 )
@@ -86,6 +89,7 @@ CardSettings = Callable[
 ]
 SWITCH_POLL_S = 1.0  # how often a switching engine is asked whether it has loaded
 EXIT_WAIT_S = 3.0  # how long an engine that stopped answering gets to be seen exiting
+RECOVERY_LOAD_TIMEOUT_S = 300.0
 
 
 class EngineService:
@@ -115,6 +119,7 @@ class EngineService:
         self.supervisor = Supervisor(settings.data_root / "engines" / "logs")
         self.installer = Installer()
         self._tasks: set[asyncio.Task[None]] = set()
+        self._closing = False
         self._lifecycle: dict[str, asyncio.Lock] = {}  # engine type -> start/stop/install
         self._saving = asyncio.Lock()  # one settings update at a time: they share one file
 
@@ -267,7 +272,7 @@ class EngineService:
                 )
             if time.monotonic() > deadline:
                 raise EngineTimeoutError(
-                    f"{engine} did not load {card} in time (launch.swap_timeout_s)",
+                    f"{engine} did not load {card} in time",
                     backend=engine,
                 )
             await asyncio.sleep(SWITCH_POLL_S)
@@ -435,6 +440,98 @@ class EngineService:
             models_dir=self._settings.models_dir,
             since=since,
         )
+
+    @contextlib.asynccontextmanager
+    async def recover_vram(
+        self,
+        engine: str,
+        error: ImaginerError,
+        since: datetime,
+        probe: Callable[[], Awaitable[BackendHealth]],
+    ) -> AsyncIterator[bool]:
+        """Lend the chat model's GPU memory to one image retry."""
+        chat = self._settings.orchestration.shared_gpu_recovery.get(engine)
+        crashed = isinstance(error, EngineCrashedError)
+        report = error.extra.get("engine_report") or {}
+        failed = error.extra.get("engine_job_status") == "failed"
+        gpu_oom = report.get("gpu_out_of_memory") or diagnostics.gpu_out_of_memory(error.detail)
+        if chat is None or not gpu_oom or not (failed or crashed) or not self.running_command(chat):
+            yield False
+            return
+
+        admission = self._registry.chat_admissions[chat]
+        async with admission.drain(), self._lock("llamacpp"), self._lock("sdcpp"):
+            image_config, chat_config = self.effective(engine), self.effective(chat)
+            chat_argv = self.running_command(chat)
+            if (
+                self._closing
+                or chat_argv is None
+                or not isinstance(image_config, SdCppBackendConfig)
+                or not isinstance(chat_config, LlamaCppBackendConfig)
+                or not is_loopback_host(urlsplit(image_config.base_url).hostname or "")
+                or not is_loopback_host(urlsplit(chat_config.base_url).hostname or "")
+            ):
+                yield False
+                return
+
+            image = self.supervisor.peek(engine)
+            image_argv = None
+            if image is not None and (run := image.run) is not None and not image.alive:
+                if (
+                    image.state != "exited"
+                    or run.exited_at is None
+                    or run.exited_at < since
+                    or self._installing("sdcpp")
+                ):
+                    yield False
+                    return
+                image_argv = run.argv
+            elif crashed:
+                yield False  # an operator already replaced the failed run
+                return
+
+            log.info("engine.vram_recovery", image_engine=engine, chat_engine=chat)
+            stopping = asyncio.create_task(self.supervisor.stop(chat))
+            try:
+                await asyncio.shield(stopping)
+                if image_argv is not None:
+                    await self.supervisor.start(engine, image_argv)
+                    swap_timeout = (
+                        image_config.launch.swap_timeout_s
+                        if image_config.launch is not None
+                        else RECOVERY_LOAD_TIMEOUT_S
+                    )
+                    await self._loaded(
+                        engine, "its image model", probe, time.monotonic() + swap_timeout
+                    )
+                yield True
+            finally:
+                restoring = asyncio.create_task(self._restore_chat(chat, chat_argv, stopping))
+                cancelled = False
+                while not restoring.done():
+                    try:
+                        await asyncio.shield(restoring)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                if cancelled:
+                    raise asyncio.CancelledError
+
+    async def _restore_chat(
+        self, name: str, argv: list[str], stopping: asyncio.Task[EngineProcess]
+    ) -> None:
+        async def probe() -> BackendHealth:
+            return await self._registry.probe(name) or BackendHealth(status=BackendStatus.DOWN)
+
+        try:
+            await stopping
+            if self._closing:
+                return
+            await self.supervisor.start(name, argv)
+            await self._loaded(
+                name, "its chat model", probe, time.monotonic() + RECOVERY_LOAD_TIMEOUT_S
+            )
+        except Exception:
+            log.exception("engine.vram_recovery_reload_failed", engine=name)
 
     # --- process -------------------------------------------------------------------
 
@@ -719,6 +816,7 @@ class EngineService:
         task.add_done_callback(self._tasks.discard)
 
     async def aclose(self) -> None:
+        self._closing = True
         for task in list(self._tasks):
             task.cancel()
         # Installs first: a cancelled one still stops its build, releases the install lock

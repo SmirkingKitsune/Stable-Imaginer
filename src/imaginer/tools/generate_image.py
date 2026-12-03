@@ -20,7 +20,6 @@ from imaginer.tools.images import (
 class GenerateImageArgs(ImageOptions):
     prompt: str = Field(
         min_length=1,
-        max_length=4000,
         description=(
             "Detailed visual description of the image: subject, setting, style, lighting, "
             "composition. Quote any text that must appear in the image."

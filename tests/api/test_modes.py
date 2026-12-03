@@ -104,7 +104,9 @@ async def test_raw_mode_sends_the_words_to_the_image_model_as_they_are(
     studio: httpx.AsyncClient, fake_llama: FakeLlama, fake_sd: FakeSdCpp
 ) -> None:
     cid = await _conversation(studio)
-    prompt = "masterpiece, a red fox in snow, (detailed fur:1.2)"
+    prompt = "masterpiece, " + "a red fox in snow, " * 5_500 + "(detailed fur:1.2)"
+    chat = await studio.post(f"/v1/conversations/{cid}/messages", json={"content": prompt})
+    assert chat.status_code == 422
     events = await _send(studio, cid, content=prompt, mode="raw", qa=False)
 
     assert fake_llama.requests == []  # no LLM in the turn
@@ -133,17 +135,18 @@ async def test_raw_mode_with_an_attached_image_edits_it(
         files={"file": ("cat.png", image_bytes(64, 64), "image/png")},
     )
     artifact = upload.json()
-    await _send(
-        studio, cid, content="make it night", attachments=[artifact["id"]], mode="raw", qa=False
-    )
+    prompt = "Keep the composition, " * 200 + "make it night"
+    await _send(studio, cid, content=prompt, attachments=[artifact["id"]], mode="raw", qa=False)
 
     _, caller, result = await _messages(studio, cid)
     (call,) = caller["tool_calls"]
     assert call["function"]["name"] == "edit_image"
     assert json.loads(call["function"]["arguments"]) == {
         "images": [artifact["label"]],
-        "prompt": "make it night",
+        "prompt": prompt,
     }
+    (body,) = fake_sd.requests
+    assert body["prompt"] == prompt
     assert json.loads(result["content_text"])["edited"] == [artifact["label"]]
     assert fake_llama.requests == []
 
@@ -327,12 +330,15 @@ async def test_a_failed_check_redoes_the_call_with_its_changes(
 async def test_the_check_revises_the_prompt_and_rerolls(
     studio: httpx.AsyncClient, fake_llama: FakeLlama, fake_sd: FakeSdCpp
 ) -> None:
+    prompt = "A warm shop window, " * 220 + 'with a wooden sign that reads "OPEN"'
+    negative = "duplicated letters, " * 110 + "motion blur"
     fake_llama.queue(
         FakeLlama.tool_call("generate_image", {"prompt": "a sign", "seed": 7}),
         _verdict(
             verdict="redo",
             issues=["the sign is blank"],
-            prompt='a wooden sign that reads "OPEN"',
+            prompt=prompt,
+            negative_prompt=negative,
             cfg_scale=99,
             new_seed=True,
         ),
@@ -344,7 +350,8 @@ async def test_the_check_revises_the_prompt_and_rerolls(
 
     first, second = fake_sd.requests
     assert first["seed"] == 7
-    assert second["prompt"] == 'a wooden sign that reads "OPEN"'
+    assert second["prompt"] == prompt
+    assert second["negative_prompt"] == negative
     assert second["sample_params"]["guidance"] == {"txt_cfg": 30.0}  # clamped
     assert second["seed"] != 7
 

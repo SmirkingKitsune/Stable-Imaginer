@@ -66,13 +66,13 @@ async function request(method, path, { json, body, headers = {}, signal } = {}) 
     // Not a problem+json body.
   }
   const error = new ApiError(resp.status, problem);
-  if (resp.status === 401) onUnauthorized(error);
+  if (resp.status === 401 && !signal?.aborted) onUnauthorized(error);
   throw error;
 }
 
 const getJson = async (path, opts) => (await request('GET', path, opts)).json();
-const sendJson = async (method, path, json) => {
-  const resp = await request(method, path, { json });
+const sendJson = async (method, path, json, { signal } = {}) => {
+  const resp = await request(method, path, { json, signal });
   return resp.status === 204 ? null : resp.json();
 };
 
@@ -93,7 +93,7 @@ const at = (id, path) => `${baseOf(id)}${path}`;
 
 export const api = {
   /** This server's backends, or (base) those of the linked instance behind that prefix. */
-  backends: (base = '') => getJson(`${base}v1/backends`),
+  backends: (base = '', signal) => getJson(`${base}v1/backends`, { signal }),
 
   conversations({ cursor = null, limit = 48, archived = false } = {}) {
     const q = new URLSearchParams({ limit });
@@ -102,19 +102,19 @@ export const api = {
     return getJson(`v1/conversations?${q}`);
   },
   /** This server's conversations and every linked instance's: items carry their origin. */
-  gallery({ cursor = null, limit = 48, archived = false } = {}) {
+  gallery({ cursor = null, limit = 48, archived = false, signal } = {}) {
     const q = new URLSearchParams({ limit });
     if (cursor) q.set('cursor', cursor);
     if (archived) q.set('include_archived', 'true');
-    return getJson(`v1/gallery?${q}`);
+    return getJson(`v1/gallery?${q}`, { signal });
   },
   /** One page of a server-side search: {items (with .match), scanned, total, next_cursor}. */
-  search({ q, fields = null, archived = false, cursor = null, limit = 60 }) {
+  search({ q, fields = null, archived = false, cursor = null, limit = 60, signal }) {
     const p = new URLSearchParams({ q, limit });
     if (fields) p.set('fields', fields);
     if (archived) p.set('include_archived', 'true');
     if (cursor) p.set('cursor', cursor);
-    return getJson(`v1/conversations/search?${p}`);
+    return getJson(`v1/conversations/search?${p}`, { signal });
   },
   conversation: (id) => getJson(at(id, `v1/conversations/${id}`)),
   createConversation: (title) => sendJson('POST', 'v1/conversations', { title }),
@@ -173,13 +173,13 @@ export const api = {
     }),
 
   // --- engines (designs 1a–1d) ---
-  engines: () => getJson('v1/engines'),
+  engines: (signal) => getJson('v1/engines', { signal }),
   engine: (name) => getJson(`v1/engines/${name}`),
   updateEngine: (name, patch) => sendJson('PATCH', `v1/engines/${name}`, patch),
   startEngine: (name) => sendJson('POST', `v1/engines/${name}/start`),
   stopEngine: (name) => sendJson('POST', `v1/engines/${name}/stop`),
-  engineLog: (name, errors = false) => getJson(`v1/engines/${name}/log${errors ? '?errors=true' : ''}`),
-  installPlan: (name, body) => sendJson('POST', `v1/engines/${name}/install/plan`, body),
+  engineLog: (name, errors = false, signal) => getJson(`v1/engines/${name}/log${errors ? '?errors=true' : ''}`, { signal }),
+  installPlan: (name, body, signal) => sendJson('POST', `v1/engines/${name}/install/plan`, body, { signal }),
   install: (name, body) => sendJson('POST', `v1/engines/${name}/install`, body),
   cancelInstall: (name) => sendJson('POST', `v1/engines/${name}/install/cancel`),
   checkUpdate: (name) => getJson(`v1/engines/${name}/update`),
@@ -198,12 +198,12 @@ export const api = {
   setHubToken: (token) => sendJson('PUT', 'v1/hub/token', { token }),
   clearHubToken: () => sendJson('DELETE', 'v1/hub/token'),
   /** {q, format, sort, limit, base_model, relation} */
-  hubSearch: (params) => getJson(`v1/hub/search?${new URLSearchParams(params)}`),
+  hubSearch: (params, signal) => getJson(`v1/hub/search?${new URLSearchParams(params)}`, { signal }),
   /** A repo's layout, matched to engine's model settings. ref: anything a person pastes. */
-  hubRepo: (ref, engine = null, model = null) => getJson(`v1/hub/repo?${new URLSearchParams({
+  hubRepo: (ref, engine = null, model = null, signal) => getJson(`v1/hub/repo?${new URLSearchParams({
     ref, ...(engine ? { engine } : {}), ...(model ? { model } : {}),
-  })}`),
-  hubDownloads: () => getJson('v1/hub/downloads'),
+  })}`, { signal }),
+  hubDownloads: (signal) => getJson('v1/hub/downloads', { signal }),
   hubDownload: (body) => sendJson('POST', 'v1/hub/downloads', body),
   cancelHubDownload: (id) => sendJson('POST', `v1/hub/downloads/${id}/cancel`),
   /** Live `download` events; read them with readEvents. */
@@ -259,14 +259,14 @@ export const api = {
 
   // --- the artifact library (every image, here and on linked instances) ---
   /** {cursor, limit, kind: image|mask|all, source: [..], q, pinned, origin} */
-  library({ cursor = null, limit = 60, kind = 'image', source = [], q = '', pinned = false, origin = null } = {}) {
+  library({ cursor = null, limit = 60, kind = 'image', source = [], q = '', pinned = false, origin = null, signal } = {}) {
     const p = new URLSearchParams({ limit, kind });
     if (cursor) p.set('cursor', cursor);
     for (const s of source) p.append('source', s);
     if (q) p.set('q', q);
     if (pinned) p.set('pinned', 'true');
     if (origin) p.set('origin', origin);
-    return getJson(`v1/artifact-library?${p}`);
+    return getJson(`v1/artifact-library?${p}`, { signal });
   },
   /** {ref, name, notes, tags}: keeps a copy of the image, so it outlives its conversation. */
   pinImage: (body) => sendJson('POST', 'v1/artifact-library/pins', body),

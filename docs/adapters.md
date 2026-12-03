@@ -122,6 +122,26 @@ already have accepted it (see `SdCppBackend._submit`).
   `tests/backends/test_diffusers.py` checks that every backend module imports with `torch`
   blocked.
 
+## Shared GPU recovery
+
+When SDcpp and llama.cpp use the same GPU, opt in by adding their backend names to the
+profile or its `.local.yaml` override, then restart Stable-Imaginer. The map is empty by
+default. Use local endpoints and start llama.cpp through the Engines screen or autostart.
+
+```yaml
+orchestration:
+  shared_gpu_recovery:
+    sdcpp: llama
+```
+
+After a confirmed GPU out-of-memory failure, Stable-Imaginer waits for active chat requests to
+finish and queues new ones. It stops llama.cpp to release the model and KV cache, then retries
+the failed image once with the same request. If the managed SDcpp process crashed, it restarts
+with the same model before the retry. It reloads llama.cpp after the retry, including on failure
+or cancellation. Waiting chats can continue once the model is ready, with a cold KV cache.
+For SDcpp started outside Stable-Imaginer, recovery requires the failed job to report the GPU
+allocation error directly. Set up the map only for engines that share a physical GPU.
+
 ## Adding a backend type
 
 1. **Config:** add a pydantic config class in `core/config.py` with `type: Literal["mytype"]`,

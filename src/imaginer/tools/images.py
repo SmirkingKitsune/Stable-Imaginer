@@ -20,9 +20,7 @@ class ImageOptions(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    negative_prompt: str | None = Field(
-        default=None, max_length=2000, description="Things that must not appear."
-    )
+    negative_prompt: str | None = Field(default=None, description="Things that must not appear.")
     aspect_ratio: AspectRatio | None = Field(
         default=None, description="Shape of the image. Omit for the default."
     )

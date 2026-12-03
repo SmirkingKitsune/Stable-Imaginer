@@ -10,10 +10,12 @@
 // file is a first guess, the user's call wins. Usage comes from the LoRAs each job records.
 
 import { api, setImage, setImageUrl } from './api.js';
+import { bindCardDrafts } from './card-editor.js';
 import { announce, connectionStrip, dialog, menu, modal, statusLine, toast } from './chrome.js';
-import { append, corners, h, icon, iconButton, clear } from './dom.js';
+import { append, corners, h, icon, iconButton, clear, keepFocus } from './dom.js';
 import { ago, plural } from './format.js';
 import { hubDialog } from './hub.js';
+import { editLoraList, openLoraEditor } from './lora-editor.js';
 import { convHash } from './origin.js';
 import { imageEngine, lastPlace, loadLoras, queueLoras } from './store.js';
 
@@ -34,6 +36,13 @@ const bytes = (n) => (n == null ? '' : n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB`
   : n >= 1e6 ? `${Math.round(n / 1e6)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
 const weightText = (w) => `×${Number(w).toFixed(2).replace(/\.?0+$/, '')}`;
 const folderOf = (item) => (item.local ? (item.folder ? `${item.folder}/` : 'top folder') : `on ${item.origin}`);
+const sameText = (a, b) => a.toLowerCase() === b.toLowerCase();
+const hasTag = (tags, tag) => tags.some((t) => sameText(t, tag));
+
+function changeTag(tags, tag, included) {
+  if (!included) return tags.filter((t) => !sameText(t, tag));
+  return hasTag(tags, tag) ? tags : [...tags, tag];
+}
 
 function remembered() {
   try {
@@ -109,9 +118,9 @@ export function lorasScreen({ navigate }) {
   const strip = connectionStrip();
   const el = h('div.screen.loras', header, strip.el, scroller, bulk);
 
-  async function refresh() {
+  async function refresh({ fresh = false } = {}) {
     try {
-      lib = await loadLoras();
+      lib = await loadLoras({ fresh });
       if (!lib) throw new Error('the library could not be loaded');
       error = null;
     } catch (err) {
@@ -364,24 +373,27 @@ export function lorasScreen({ navigate }) {
   function tagMenu(anchor, items) {
     const tags = [...new Set([...lib.tags, ...SUGGESTED_TAGS])];
     menu(anchor, [
-      ...tags.map((t) => ({
-        label: t, checked: items.every((i) => i.tags.includes(t)),
-        onclick: () => {
-          const all = items.every((i) => i.tags.includes(t));
-          Promise.all(items.map((i) => api.updateLora(i.id, { tags: all ? i.tags.filter((x) => x !== t) : [...i.tags, t] })))
-            .then(() => { announce(`${all ? 'Untagged' : 'Tagged'} ${t}`); refresh(); }, (err) => toast(err.message, { error: true }));
-        },
-      })),
+      ...tags.map((tag) => {
+        const checked = items.every((i) => hasTag(i.tags, tag));
+        return { label: tag, checked, onclick: () => saveTag(items, tag, !checked) };
+      }),
       {
         label: 'New tag…', icon: 'plus',
         onclick: async () => {
-          const t = (await dialog({ title: 'New tag', input: { placeholder: 'Tag' }, confirm: 'Tag' }))?.trim();
-          if (!t) return;
-          await Promise.all(items.map((i) => api.updateLora(i.id, { tags: [...i.tags, t] }))).catch((err) => toast(err.message, { error: true }));
-          refresh();
+          const tag = (await dialog({ title: 'New tag', input: { placeholder: 'Tag' }, confirm: 'Tag' }))?.trim().replace(/\s+/g, ' ');
+          if (tag) await saveTag(items, tag, true);
         },
       },
     ]);
+  }
+
+  async function saveTag(items, tag, included) {
+    const results = await Promise.allSettled(items.map(({ id }) =>
+      editLoraList(id, 'tags', (tags) => changeTag(tags, tag, included))));
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) toast(failure.reason.message, { error: true });
+    else announce(`${included ? 'Tagged' : 'Untagged'} ${tag}`);
+    await refresh({ fresh: true });
   }
 
   /** The presets of the first one's engines; each LoRA goes in at its default weight. */
@@ -500,9 +512,15 @@ export function lorasScreen({ navigate }) {
 // --- one LoRA (design 2b) ----------------------------------------------------------------
 
 export function loraScreen({ id, navigate }) {
+  const { editor, release } = openLoraEditor(id);
   let d = null;
   let error = null;
   let gone = false;
+  const { bindDraft, redraw } = bindCardDrafts(editor, {
+    isActive: () => !gone,
+    write: (body) => Object.hasOwn(body, 'folder') ? api.moveLora(id, body.folder) : api.updateLora(id, body),
+    finishSave,
+  });
 
   const status = statusLine();
   const meta = h('span.topbar-meta');
@@ -517,28 +535,46 @@ export function loraScreen({ id, navigate }) {
 
   async function load() {
     try {
-      d = await api.lora(id);
+      await editor.run(() => api.lora(id));
       error = null;
     } catch (err) {
       error = err.message;
     }
-    if (!gone) render();
+    render();
   }
 
-  /** Save, then show what the server made of it; the pickers' copy reloads too. */
-  async function save(call, word = null) {
+  async function finishSave(request, { word = null, retry = null } = {}) {
     try {
-      d = await call();
-      if (word) toast(word);
-      loadLoras();
+      await request;
+      if (!gone && word) toast(word);
+      void loadLoras({ fresh: true });
     } catch (err) {
-      toast(err.message, { error: true });
+      if (!gone) {
+        const action = retry?.available() ? { label: 'Retry', onclick: retry.run } : null;
+        toast(err.message, { error: true, action });
+      }
     }
-    if (!gone) render();
+    render();
   }
-  const patch = (body, word = null) => save(() => api.updateLora(id, body), word);
+
+  const save = (call, word = null) => finishSave(editor.run(call), { word });
+  const patch = (body) => save(() => api.updateLora(id, body));
+
+  function editList(field, change) {
+    function commit() {
+      if (gone) return;
+      void finishSave(editLoraList(id, field, change), { retry: { available: () => true, run: commit } });
+    }
+    commit();
+  }
 
   function render() {
+    if (gone) return;
+    d = editor.card;
+    redraw(() => keepFocus(main, draw));
+  }
+
+  function draw() {
     clear(main);
     if (!d) {
       main.append(h('div.notice', error ?? 'Loading…'),
@@ -585,33 +621,32 @@ export function loraScreen({ id, navigate }) {
   function presetMenu(anchor) {
     menu(anchor, d.presets.map((p) => ({
       label: `${p.name} · ${p.engine}`, checked: p.included,
-      onclick: () => save(() => api.loraPreset(id, { engine: p.engine, preset: p.name, weight: p.included ? null : d.default_weight }),
+      onclick: () => save((card) => api.loraPreset(id, { engine: p.engine, preset: p.name, weight: p.included ? null : card.default_weight }),
         p.included ? `Taken out of ${p.name}` : `Added to ${p.name}`),
     })));
   }
 
   // --- cells ---------------------------------------------------------------------------
 
-  const enter = (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') e.target.blur(); };
+  const enter = (e) => { if (e.key === 'Enter' && !e.isComposing && e.target.tagName === 'INPUT') e.target.blur(); };
 
   function nameCell() {
-    const input = h('input.seed-input.text', {
-      value: d.custom_name ? d.name : '', placeholder: d.file_name.replace(/\.[^.]+$/, ''), 'aria-label': 'Display name',
-      onchange: () => patch({ name: input.value }), onkeydown: enter,
-    });
+    const confirmed = d.custom_name ? d.name : '';
+    const input = bindDraft(h('input.seed-input.text', {
+      placeholder: d.file_name.replace(/\.[^.]+$/, ''), 'aria-label': 'Display name',
+      dataset: { key: 'name' }, onkeydown: enter,
+    }), confirmed, (name) => (name === confirmed ? null : { name }));
     return h('div.tray-cell', h('span.eyebrow', 'Display name'), h('label.seed-field', input),
       h('span.tray-hint', 'The file keeps its name; prompts and presets still use the path.'));
   }
 
   function weightCell() {
-    const input = h('input.seed-input', {
-      type: 'number', step: 0.05, min: -10, max: 10, value: String(d.default_weight), 'aria-label': 'Default weight',
-      onchange: () => {
-        const v = Number(input.value);
-        if (Number.isFinite(v) && v >= -10 && v <= 10) patch({ default_weight: v });
-        else input.value = String(d.default_weight);
-      },
-      onkeydown: enter,
+    const input = bindDraft(h('input.seed-input', {
+      type: 'number', step: 0.05, min: -10, max: 10, 'aria-label': 'Default weight',
+      dataset: { key: 'default_weight' }, onkeydown: enter,
+    }), d.default_weight, (value) => {
+      const weight = Number(value);
+      return Number.isFinite(weight) && weight >= -10 && weight <= 10 ? { default_weight: weight } : null;
     });
     return h('div.tray-cell', h('span.eyebrow', 'Default weight'),
       h('div.size-row', h('label.seed-field', h('span.mono-meta', '×'), input),
@@ -624,22 +659,32 @@ export function loraScreen({ id, navigate }) {
 
   function wordsCell() {
     const words = d.triggers;
-    const put = (next) => patch({ triggers: next });
+    const field = 'new-trigger';
     const add = h('input.seed-input.text', {
-      placeholder: 'Add a word, Enter', 'aria-label': 'Add a trigger word',
+      placeholder: 'Add a word, Enter', 'aria-label': 'Add a trigger word', dataset: { key: field },
+      value: editor.value(field, ''), oninput: () => editor.edit(field, add.value, ''),
       onkeydown: (e) => {
         if (e.key !== 'Enter' || e.isComposing) return;
         e.preventDefault();
-        const text = add.value.trim();
-        if (text) put([...words, { text, on: true }]);
+        const text = add.value.trim().replace(/\s+/g, ' ');
+        if (!text) return;
+        editor.discard(field);
+        add.value = '';
+        editList('triggers', (current) => (current.some((w) => sameText(w.text, text))
+          ? current : [...current, { text, on: true }]));
       },
     });
-    const chips = words.map((t, i) => h('span.mention.lib-word-chip', { class: t.on ? '' : 'off' },
+    const chips = words.map((t) => h('span.mention.lib-word-chip', { class: t.on ? '' : 'off' },
       h('button.lib-word-toggle', {
         type: 'button', title: t.on ? 'On: added to the prompt. Click to turn off' : 'Off. Click to turn on', 'aria-pressed': String(t.on),
-        onclick: () => put(words.map((w, j) => (j === i ? { ...w, on: !w.on } : w))),
+        onclick: () => editList('triggers', (current) => current.map((w) => (
+          sameText(w.text, t.text) && w.on === t.on ? { ...w, on: !t.on } : w
+        ))),
       }, t.text, !t.on && h('span.muted', '\u00a0(off)')),
-      h('button.lib-word-x', { type: 'button', title: `Remove ${t.text}`, 'aria-label': `Remove ${t.text}`, onclick: () => put(words.filter((_, j) => j !== i)) }, icon('x', 11))));
+      h('button.lib-word-x', {
+        type: 'button', title: `Remove ${t.text}`, 'aria-label': `Remove ${t.text}`,
+        onclick: () => editList('triggers', (current) => current.filter((w) => !sameText(w.text, t.text))),
+      }, icon('x', 11))));
     const from = d.triggers_from
       ? `From ${d.triggers_from}: ${d.file_triggers.map((w) => `“${w}”`).join(', ')}.`
       : d.file_triggers.length ? 'Your words.' : 'Neither the file nor its Hub card names any.';
@@ -652,39 +697,44 @@ export function loraScreen({ id, navigate }) {
   }
 
   function notesCell() {
-    const area = h('textarea.edit-text.lib-notes', {
+    const area = bindDraft(h('textarea.edit-text.lib-notes', {
       'aria-label': 'Notes', placeholder: 'What it is good at, the weight that works…',
-      onchange: () => patch({ notes: area.value }),
-    });
-    area.value = d.notes;
+      dataset: { key: 'notes' },
+    }), d.notes, (notes) => ({ notes }));
     return h('div.tray-cell', h('span.eyebrow', 'Notes'), area);
   }
 
   function tagsCell() {
-    const all = [...new Set([...d.tags, ...SUGGESTED_TAGS])];
-    const toggle = (t) => patch({ tags: d.tags.includes(t) ? d.tags.filter((x) => x !== t) : [...d.tags, t] });
+    const all = [...d.tags, ...SUGGESTED_TAGS.filter((tag) => !hasTag(d.tags, tag))];
+    const setTag = (tag, included) => editList('tags', (current) => changeTag(current, tag, included));
     return h('div.tray-cell', h('span.eyebrow', 'Tags'),
       h('div.tray-opts', all.map((t) => h('button.pick.lib-tag', {
-        type: 'button', class: d.tags.includes(t) ? 'on' : '', 'aria-pressed': String(d.tags.includes(t)), onclick: () => toggle(t),
+        type: 'button', class: d.tags.includes(t) ? 'on' : '', 'aria-pressed': String(d.tags.includes(t)),
+        onclick: () => setTag(t, !d.tags.includes(t)),
       }, t)),
       h('button.pick.lib-tag.new', {
         type: 'button',
         onclick: async () => {
-          const t = (await dialog({ title: 'New tag', input: { placeholder: 'Tag' }, confirm: 'Add' }))?.trim();
-          if (t) patch({ tags: [...d.tags, t] });
+          const t = (await dialog({ title: 'New tag', input: { placeholder: 'Tag' }, confirm: 'Add' }))?.trim().replace(/\s+/g, ' ');
+          if (t) setTag(t, true);
         },
       }, '+ New')));
   }
 
   function folderCell() {
-    const input = h('input.seed-input.path-input', {
-      value: d.folder ? `${d.folder}/` : '', placeholder: 'the top folder', spellcheck: false, 'aria-label': 'Folder',
-      onchange: () => {
-        const folder = input.value.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-        if (folder === d.folder) return;
-        save(() => api.moveLora(id, folder), `Moved to ${folder ? `${folder}/` : 'the top folder'}`);
+    const original = d.folder;
+    const normalizeFolder = (value) => value.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const input = bindDraft(h('input.seed-input.path-input', {
+      placeholder: 'the top folder', spellcheck: false, 'aria-label': 'Folder',
+      dataset: { key: 'folder' }, onkeydown: enter,
+    }), original ? `${original}/` : '', (value) => {
+      const folder = normalizeFolder(value);
+      return folder === original ? null : { folder };
+    }, {
+      word(value) {
+        const folder = normalizeFolder(value);
+        return `Moved to ${folder ? `${folder}/` : 'the top folder'}`;
       },
-      onkeydown: enter,
     });
     return h('div.tray-cell', h('span.eyebrow', 'Folder'), h('label.seed-field', icon('folder', 13), input),
       h('span.tray-hint', 'Moving it changes its path: presets that name it are updated.'));
@@ -708,7 +758,10 @@ export function loraScreen({ id, navigate }) {
       return h('div.lora-row.lib-preset',
         h('input', {
           type: 'checkbox', checked: p.included, 'aria-label': `In ${p.name}`,
-          onchange: () => save(() => api.loraPreset(id, { engine: p.engine, preset: p.name, weight: p.included ? null : d.default_weight })),
+          onchange: (e) => {
+            const included = e.target.checked;
+            save((card) => api.loraPreset(id, { engine: p.engine, preset: p.name, weight: included ? card.default_weight : null }));
+          },
         }),
         h('span.lib-preset-name', h('span.lib-preset-title', p.name), h('span.mono-meta', [p.engine, p.description].filter(Boolean).join(' · '))),
         weight || h('span'),
@@ -734,8 +787,9 @@ export function loraScreen({ id, navigate }) {
           toast('A preset name is lowercase letters, digits, - and _', { error: true });
           return;
         }
+        const description = descInput.value.trim();
         close();
-        save(() => api.loraPreset(id, { engine, preset: name, weight: d.default_weight, create: true, description: descInput.value.trim() }), `Made ${name}`);
+        save((card) => api.loraPreset(id, { engine, preset: name, weight: card.default_weight, create: true, description }), `Made ${name}`);
       };
       nameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(); });
       const seg = engines.length > 1 && h('div.tray-seg', engines.map((n) => h('button.pick', {
@@ -773,10 +827,10 @@ export function loraScreen({ id, navigate }) {
           onclick: () => m.call !== key && patch({ compat: { [m.key]: key } }),
         }, label)))));
     }
-    const lineage = h('input.seed-input.text', {
-      value: d.lineage, placeholder: d.lineage_default || 'e.g. Qwen-Image 2.x', 'aria-label': 'Lineage', spellcheck: false,
-      onchange: () => patch({ lineage: lineage.value }), onkeydown: enter,
-    });
+    const lineage = bindDraft(h('input.seed-input.text', {
+      placeholder: d.lineage_default || 'e.g. Qwen-Image 2.x', 'aria-label': 'Lineage', spellcheck: false,
+      dataset: { key: 'lineage' }, onkeydown: enter,
+    }), d.lineage, (lineage) => ({ lineage }));
     return h('div.tray-cell',
       h('div.cell-head', h('span.eyebrow', 'Compatibility · per model'), h('span.spacer'),
         h('span.tray-hint.only-wide', 'detected from the file\'s keys · your call wins')),
@@ -904,6 +958,7 @@ export function loraScreen({ id, navigate }) {
     el,
     destroy() {
       gone = true;
+      release();
       status.destroy();
       strip.destroy();
     },

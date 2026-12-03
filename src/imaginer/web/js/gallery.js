@@ -14,30 +14,32 @@
 // server's own, and carry their instance's name. They stay where they are: opening one
 // goes through this server to that instance. One that doesn't answer is noted in the header.
 
-import { api, setImage } from './api.js';
+import { setImage } from './api.js';
 import { announce, brand, connectionStrip, statusLine } from './chrome.js';
 import { corners, h, icon, iconButton, clear } from './dom.js';
 import { ago, plural, ratioOf, truncate } from './format.js';
+import { createGallerySearch } from './gallery-search.js';
 import { convHash } from './origin.js';
 import { promptBar } from './promptbar.js';
-import { connectionLost, loadGallery, on, progressOf, running, send, setArchived, state, watchTurn } from './store.js';
+import { connectionLost, isConversationDeleted, loadGallery, on, progressOf, running, send, setArchived, state, watchTurn } from './store.js';
 
 const END_SPACER = 560; // px of open space after the last tile (design 1d)
 const END_RULE = 72; // px from the top of the end block to below its rule, plus a margin
 const END_EASE = 160; // px of spare room over which the bar eases from docked to centred
-const SEARCH_DEBOUNCE_MS = 250;
-const SEARCH_PAGE = 60;
-const FILTERS = { all: 'title,prompt,label,reply', titles: 'title', prompts: 'prompt' };
+const PAGE_MARGIN = 900; // start loading before the user reaches the end
 
 export function galleryScreen({ archived = false, navigate }) {
   setArchived(archived);
   let endP = 0;
-  // Search: q is what was typed; the rest is the server's answer so far.
-  const found = {
-    q: '', filter: 'all', archived, items: [], scanned: 0, total: 0, done: true, error: null, run: 0,
-  };
-  let debounce = null;
   let roving = null; // id of the tile that holds the tab stop
+  const gallerySearch = createGallerySearch({
+    archived,
+    includeItem: (item) => !isConversationDeleted(item.id),
+    onChange: layout,
+    onPage: (items) => { for (const hit of items) if (hit.turn_running) watchTurn(hit.id); },
+    onError: (error) => { if (error.status === 0) connectionLost(); },
+    onComplete: (count) => announce(`${plural(count, 'conversation')} found`),
+  });
 
   const clearBtn = h('button.att-x.search-clear', {
     type: 'button', title: 'Clear search', 'aria-label': 'Clear search', hidden: true,
@@ -48,17 +50,14 @@ export function galleryScreen({ archived = false, navigate }) {
     'aria-label': 'Search conversations',
     oninput: () => {
       clearBtn.hidden = !search.value;
-      clearTimeout(debounce);
-      debounce = setTimeout(() => startSearch(search.value.trim()), SEARCH_DEBOUNCE_MS);
+      gallerySearch.setQuery(search.value);
     },
     onkeydown: (e) => {
       if (e.key === 'Escape') { resetSearch(); search.blur(); }
       if (e.key === 'Enter') {
-        // Enter opens the first result.
+        // Start a queued search now, or open the first result of the current search.
         e.preventDefault();
-        clearTimeout(debounce);
-        if (found.q !== search.value.trim()) startSearch(search.value.trim());
-        else if (found.items[0]) columns.querySelector('.tile')?.click();
+        if (!gallerySearch.flush() && gallerySearch.state.items.length) columns.querySelector('.tile')?.click();
       }
     },
     onblur: () => { if (!search.value) header.classList.remove('searching'); },
@@ -93,8 +92,8 @@ export function galleryScreen({ archived = false, navigate }) {
   const progress = h('div.search-progress', { hidden: true, 'aria-hidden': 'true' }, h('i'));
   const resultCount = h('span.search-count');
   const resultMeta = h('span.mono-meta');
-  const filterBtn = (key, text) => h('button.pick', { type: 'button', dataset: { key }, onclick: () => setFilter(key) }, text);
-  const archivedBtn = h('button.pick', { type: 'button', onclick: () => toggleArchived() }, '+ Archived');
+  const filterBtn = (key, text) => h('button.pick', { type: 'button', dataset: { key }, onclick: () => gallerySearch.setFilter(key) }, text);
+  const archivedBtn = h('button.pick', { type: 'button', onclick: () => gallerySearch.toggleArchived() }, '+ Archived');
   const filters = h('div.tray-seg.search-filters', { role: 'group', 'aria-label': 'Search in' },
     filterBtn('all', 'All'), filterBtn('titles', 'Titles'), filterBtn('prompts', 'Prompts'),
     !archived && archivedBtn);
@@ -112,9 +111,10 @@ export function galleryScreen({ archived = false, navigate }) {
     draftKey: 'new',
     placeholder: 'Describe an image, or drop one in…',
     onSubmit: async (msg) => {
-      // Land on the viewer: the agent thinks there, then the images arrive on its stage.
+      const from = location.hash;
       const id = await send(null, msg);
-      navigate(`#/c/${id}`);
+      // A hash change may be waiting for the router to unmount this gallery.
+      if (el.isConnected && location.hash === from) navigate(convHash(id));
     },
     onStop: () => {},
   });
@@ -129,7 +129,7 @@ export function galleryScreen({ archived = false, navigate }) {
 
   function tile(c, match = null) {
     const key = match ? `s:${c.id}` : c.id;
-    const sig = JSON.stringify([c.title, c.image_count, c.cover?.id, c.updated_at, c.origin?.link_id, match, match && found.q]);
+    const sig = JSON.stringify([c.title, c.image_count, c.cover?.id, c.updated_at, c.origin?.link_id, match, match && gallerySearch.state.q]);
     const cached = tiles.get(key);
     if (cached?.sig === sig) return cached;
     const title = c.title || 'Untitled';
@@ -184,7 +184,7 @@ export function galleryScreen({ archived = false, navigate }) {
 
   /** The text with each occurrence of the query in a <mark>. */
   function highlight(text) {
-    const q = found.q.toLowerCase();
+    const q = gallerySearch.state.q.toLowerCase();
     if (!q) return [text];
     const parts = [];
     let at = 0;
@@ -215,6 +215,7 @@ export function galleryScreen({ archived = false, navigate }) {
   /** Shortest-column masonry: appending a page never moves the tiles above it. */
   function layout() {
     const g = state.gallery;
+    const found = gallerySearch.state;
     const off = g.sources.filter((src) => src.status !== 'ok');
     offlineNote.hidden = !off.length;
     offlineNote.textContent = off.map((src) => `${src.name} ${src.status === 'unreachable' ? 'offline' : 'unavailable'}`).join(' · ');
@@ -238,9 +239,9 @@ export function galleryScreen({ archived = false, navigate }) {
     }
     clear(columns).append(...cols);
     setRoving();
-    renderSearchHead();
+    renderSearchHead(found);
 
-    const isEmpty = g.loaded && !g.items.length && !searching;
+    const isEmpty = g.done && !g.error && !g.items.length && !searching;
     el.classList.toggle('is-empty', isEmpty && !archived);
     clear(empty);
     if (isEmpty && !archived) {
@@ -255,8 +256,12 @@ export function galleryScreen({ archived = false, navigate }) {
     }
 
     clear(end);
-    const finished = searching ? found.done : g.done;
-    if (finished) {
+    const finished = searching ? found.done : g.done && !g.loading;
+    if (!searching && g.error) {
+      end.style.height = 'auto';
+      end.append(h('div.notice', { role: 'alert' }, h('span', g.error), ' ',
+        h('button.btn-line', { type: 'button', onclick: () => loadGallery({ retry: true }) }, 'Retry')));
+    } else if (finished) {
       end.style.height = `${END_SPACER}px`;
       const label = searching
         ? found.error ? `SEARCH FAILED · ${found.error.toUpperCase()}`
@@ -266,15 +271,22 @@ export function galleryScreen({ archived = false, navigate }) {
           ? 'NO ARCHIVED CONVERSATIONS'
           : `END OF ${archived ? 'ARCHIVE' : 'GALLERY'} · ${plural(g.items.length, 'CONVERSATION')}`;
       end.append(h('div.rule-label', h('span.rule'), h('span', label), h('span.rule')));
+    } else if (!searching && g.loading) {
+      end.style.height = 'auto';
+      end.append(h('div.notice', { role: 'status' }, 'Loading conversations…'));
     } else {
       end.style.height = '0px';
     }
     updateEnd();
+    if (el.isConnected && !searching && g.loaded && !g.loading && !g.done && !g.error
+      && sentinel.getBoundingClientRect().top < scroller.getBoundingClientRect().bottom + PAGE_MARGIN) {
+      void loadGallery();
+    }
   }
 
   // --- search (design 6a) ---------------------------------------------------------------
 
-  function renderSearchHead() {
+  function renderSearchHead(found) {
     const searching = !!found.q;
     searchHead.hidden = !searching;
     progress.hidden = !searching || found.done;
@@ -294,53 +306,10 @@ export function galleryScreen({ archived = false, navigate }) {
     archivedBtn.setAttribute('aria-pressed', String(found.archived));
   }
 
-  /** Ask the server page by page; a newer search (or clearing it) stops this one. */
-  async function startSearch(q) {
-    const run = (found.run += 1);
-    Object.assign(found, { q, items: [], scanned: 0, total: 0, done: !q, error: null });
-    layout();
-    if (!q) return;
-    let cursor = null;
-    do {
-      let page;
-      try {
-        page = await api.search({
-          q, fields: FILTERS[found.filter], archived: found.archived, cursor, limit: SEARCH_PAGE,
-        });
-      } catch (err) {
-        if (run !== found.run) return;
-        if (err.status === 0) connectionLost();
-        Object.assign(found, { done: true, error: err.message });
-        layout();
-        return;
-      }
-      if (run !== found.run) return;
-      found.items.push(...page.items);
-      found.scanned += page.scanned;
-      found.total = page.total;
-      cursor = page.next_cursor;
-      for (const hit of page.items) if (hit.turn_running) watchTurn(hit.id);
-      found.done = !cursor;
-      layout();
-    } while (cursor);
-    announce(`${plural(found.items.length, 'conversation')} found`);
-  }
-
   function resetSearch() {
-    clearTimeout(debounce);
     search.value = '';
     clearBtn.hidden = true;
-    startSearch('');
-  }
-
-  function setFilter(key) {
-    found.filter = key;
-    startSearch(found.q);
-  }
-
-  function toggleArchived() {
-    found.archived = !found.archived;
-    startSearch(found.q);
+    gallerySearch.setQuery('');
   }
 
   // --- keyboard: one tab stop, arrows between tiles (design 7a) ---------------------------
@@ -397,10 +366,11 @@ export function galleryScreen({ archived = false, navigate }) {
    * its title; then it eases into the middle of that space (designs 1d, 1g). */
   function updateEnd() {
     const g = state.gallery;
+    const found = gallerySearch.state;
     const base = window.innerWidth < 720 ? 14 : 24;
     let p = 0;
     let bottom = base;
-    const finished = found.q ? found.done : g.done && g.loaded;
+    const finished = found.q ? found.done : g.done && !g.loading && !g.error;
     if (finished && end.firstChild) {
       const free = el.getBoundingClientRect().bottom - end.getBoundingClientRect().top - END_RULE;
       const room = free - dock.offsetHeight;
@@ -417,8 +387,8 @@ export function galleryScreen({ archived = false, navigate }) {
   }
 
   const observer = new IntersectionObserver((entries) => {
-    if (!found.q && entries.some((e) => e.isIntersecting)) loadGallery();
-  }, { root: scroller, rootMargin: '900px 0px' });
+    if (!gallerySearch.state.q && entries.some((e) => e.isIntersecting)) void loadGallery();
+  }, { root: scroller, rootMargin: `${PAGE_MARGIN}px 0px` });
   observer.observe(sentinel);
 
   let lastCols = 0;
@@ -438,18 +408,17 @@ export function galleryScreen({ archived = false, navigate }) {
   document.addEventListener('keydown', onSlash);
 
   const unsubscribe = [
-    on('gallery', layout),
+    on('gallery', () => { gallerySearch.pruneItems(); layout(); }),
     on('turns', () => { for (const entry of tiles.values()) paintRun(entry.id, entry); }),
   ];
   layout();
-  loadGallery({ fresh: true });
+  void loadGallery({ fresh: true });
 
   return {
     el,
     bar,
     destroy() {
-      found.run += 1;
-      clearTimeout(debounce);
+      gallerySearch.cancel();
       observer.disconnect();
       resize.disconnect();
       document.removeEventListener('keydown', onSlash);

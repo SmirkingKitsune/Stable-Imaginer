@@ -137,6 +137,8 @@ class Container:
         engines = EngineService(settings, registry, raw=raw, view=view)
         registry.set_switcher(engines)  # an sd-server's edit card swaps per task
         registry.set_reporter(engines)  # a failed sd-server says why, from its log
+        if settings.orchestration.shared_gpu_recovery:
+            registry.set_vram_recovery(engines.recover_vram)
         hub = HubService(settings, engines)
         models.attach(engines=engines, hub=hub, artifacts=artifacts)
         agents.attach(

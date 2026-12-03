@@ -68,8 +68,13 @@ let mounted = null; // the route the current screen was built for
 
 function route() {
   const r = parse(location.hash);
-  // The viewer and the Engines screen rewrite their own hash; that is not a new screen.
-  if (mounted && r.name === 'viewer' && mounted.name === 'viewer' && mounted.id === r.id) return;
+  // Image links and history select within the current viewer for this conversation.
+  if (mounted && r.name === 'viewer' && mounted.name === 'viewer' && mounted.id === r.id && mounted.link === r.link) {
+    screen.showImage(r.label);
+    mounted = r;
+    notePlace(location.hash, r.id);
+    return;
+  }
   if (mounted && r.name === 'engines' && mounted.name === 'engines') {
     if (r.engine) screen.show(r.engine); // a link, or back/forward, to another engine
     mounted = r;
@@ -149,7 +154,6 @@ whenUnauthorized(async () => {
 });
 
 window.addEventListener('hashchange', route);
-loadBackends();
 loadAgents();
 setInterval(() => { if (!document.hidden) loadBackends(); }, BACKENDS_REFRESH_MS);
 route();

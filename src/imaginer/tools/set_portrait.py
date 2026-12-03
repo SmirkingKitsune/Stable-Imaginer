@@ -34,15 +34,12 @@ class SetPortraitArgs(BaseModel):
 
     prompt: str = Field(
         min_length=1,
-        max_length=4000,
         description=(
             "Your self-portrait as you picture yourself: subject, style, colours, framing. "
             "It is painted square and shown small, so keep it simple and bold."
         ),
     )
-    negative_prompt: str | None = Field(
-        default=None, max_length=2000, description="Things that must not appear."
-    )
+    negative_prompt: str | None = Field(default=None, description="Things that must not appear.")
 
 
 class SetPortraitTool(Tool):

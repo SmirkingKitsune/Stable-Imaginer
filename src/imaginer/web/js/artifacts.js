@@ -15,21 +15,22 @@
 // prompt bar's paperclip menu.
 
 import { api, downloadLibraryItem, setLibraryImage } from './api.js';
+import { createArtifactPager, keyOf } from './artifact-pager.js';
+import { pinEditorFor, pinKey, pinPending, publishPinMetadata, savePin, watchPinSaves } from './artifact-pins.js';
+import { bindCardDrafts } from './card-editor.js';
 import { announce, connectionStrip, dialog, modal, modelName, statusLine, toast } from './chrome.js';
-import { corners, h, icon, iconButton, clear } from './dom.js';
+import { append, corners, h, icon, iconButton, clear, keepFocus } from './dom.js';
 import { ago, loraName, plural, truncate } from './format.js';
 import { convHash, place } from './origin.js';
 import { addLibraryToDraft, draft, lastPlace, placeDraft } from './store.js';
 
 const PREFS_KEY = 'imaginer.artifacts';
-const PAGE = 60;
 const MAX_ATTACHMENTS = 16; // MessageCreate.attachments
 const SEARCH_DEBOUNCE_MS = 250;
 const SOURCES = [['all', 'All'], ['generated', 'Generated'], ['edited', 'Edited'], ['upload', 'Uploaded']];
 const KINDS = [['image', 'Images'], ['mask', 'Masks'], ['all', 'Both']];
 const SOURCE_WORD = { upload: 'uploaded', generated: 'generated', edited: 'edited', derived: 'derived' };
 
-const keyOf = (item) => `${item.origin.link_id ?? 'local'}:${item.id}`;
 const titleOf = (item) => item.pin?.name || item.conversation_title || item.original_filename || item.label || 'Image';
 const bytes = (n) => (!n ? '' : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
 
@@ -48,43 +49,6 @@ function remember(prefs) {
   } catch {
     // Private mode: kept for this page only.
   }
-}
-
-/**
- * Pages of the library for one set of filters. A page can come back short (even empty)
- * while there is more: an image this server already has is left out of a linked
- * instance's page. more() keeps asking until it got something or the end.
- */
-function pager(params) {
-  const state = { items: [], sources: [], cursor: null, done: false, loading: null, error: null };
-  const seen = new Set();
-  async function more() {
-    if (state.done) return state;
-    if (state.loading) return state.loading;
-    state.loading = (async () => {
-      try {
-        for (let round = 0; round < 5 && !state.done; round += 1) {
-          const page = await api.library({ ...params(), cursor: state.cursor, limit: PAGE });
-          state.sources = page.sources;
-          state.cursor = page.next_cursor;
-          state.done = !page.next_cursor;
-          const fresh = page.items.filter((i) => !seen.has(keyOf(i)));
-          fresh.forEach((i) => seen.add(keyOf(i)));
-          state.items.push(...fresh);
-          if (fresh.length) break;
-        }
-        state.error = null;
-      } catch (err) {
-        state.error = err.message;
-        state.done = true;
-      } finally {
-        state.loading = null;
-      }
-      return state;
-    })();
-    return state.loading;
-  }
-  return { state, more };
 }
 
 /** "nas offline · old-box needs an update" for the sources that didn't list. */
@@ -119,28 +83,6 @@ function useInNextPrompt(items, navigate, { edit = false } = {}) {
   navigate(key === 'new' ? lastPlace() : convHash(key, 'chat'), { focusBar: true });
 }
 
-async function pin(item) {
-  const kept = await api.pinImage({ ref: item.ref });
-  announce('Pinned to the artifact library');
-  return kept;
-}
-
-/** Unpin; one whose conversation is gone goes for good, so that asks first. */
-async function unpin(item) {
-  if (!item.pin) return item;
-  if (!item.live) {
-    const ok = await dialog({
-      title: 'Unpin this image?',
-      body: 'Its conversation is gone: the pin is the only copy left, and it is deleted with it.',
-      confirm: 'Unpin and delete', danger: true,
-    });
-    if (!ok) return item;
-  }
-  await api.unpin(item.pin.id);
-  announce('Unpinned');
-  return item.live ? { ...item, pin: null } : null;
-}
-
 function openConversation(item, navigate) {
   if (!item.live || !item.conversation_id) return;
   place(item.conversation_id, item.origin.link_id);
@@ -154,8 +96,8 @@ export function artifactsScreen({ navigate }) {
   let query = '';
   let debounce = null;
   let gone = false;
-  let run = 0;
-  let list = pager(() => params());
+  let detail = null;
+  let bulkSaving = false;
   const checked = new Map(); // key -> item
   const tiles = new Map(); // key -> {el, sig, ratio}
 
@@ -166,6 +108,7 @@ export function artifactsScreen({ navigate }) {
     origin: prefs.origin,
     q: query,
   });
+  let list = createArtifactPager(params());
 
   const status = statusLine();
   const meta = h('span.topbar-meta');
@@ -174,10 +117,11 @@ export function artifactsScreen({ navigate }) {
     type: 'search', placeholder: 'Search prompts, files, titles, pins', 'aria-label': 'Search the artifact library',
     oninput: () => {
       clearTimeout(debounce);
-      debounce = setTimeout(() => { query = search.value.trim(); reload(); }, SEARCH_DEBOUNCE_MS);
+      list.cancel();
+      debounce = setTimeout(reload, SEARCH_DEBOUNCE_MS);
     },
     onkeydown: (e) => {
-      if (e.key === 'Escape') { search.value = ''; query = ''; reload(); search.blur(); }
+      if (e.key === 'Escape') { search.value = ''; reload(); search.blur(); }
     },
   });
   const header = h('header.topbar.sub',
@@ -198,23 +142,27 @@ export function artifactsScreen({ navigate }) {
   const el = h('div.screen.loras.artifacts', header, strip.el, scroller, bulk);
 
   function reload() {
-    run += 1;
-    list = pager(() => params());
+    clearTimeout(debounce);
+    debounce = null;
+    query = search.value.trim();
+    list.cancel();
+    list = createArtifactPager(params());
     tiles.clear();
     checked.clear();
-    render();
-    loadMore();
+    void loadMore();
   }
 
-  async function loadMore() {
-    const mine = run;
-    const before = list.state.items.length;
+  async function loadMore({ retry = false } = {}) {
+    const mine = list;
+    const { loading, done, error } = mine.state;
+    if (gone || debounce !== null || loading || done || (error && !retry)) return;
+    const pending = mine.more({ retry });
     render();
-    await list.more();
-    if (gone || mine !== run) return;
+    const added = await pending;
+    if (gone || mine !== list || debounce !== null) return;
     render();
     // Still room under the tiles: keep filling.
-    if (!list.state.done && list.state.items.length > before && sentinelVisible()) loadMore();
+    if (added && !mine.state.done && sentinelVisible()) void loadMore();
   }
 
   const sentinelVisible = () => sentinel.getBoundingClientRect().top < scroller.getBoundingClientRect().bottom + 900;
@@ -306,7 +254,9 @@ export function artifactsScreen({ navigate }) {
     offNote.title = note.title;
     meta.textContent = s.items.length ? `${plural(s.items.length, 'image')}${s.done ? '' : '+'}` : '';
     clear(notice);
-    if (s.error) notice.append(h('div.notice', s.error));
+    if (s.error) notice.append(h('div.notice',
+      h('span', s.error), ' ',
+      h('button.btn-line', { type: 'button', onclick: () => loadMore({ retry: true }) }, 'Retry')));
     else if (!s.items.length && s.done) {
       notice.append(h('div.notice.lib-empty',
         h('span.eyebrow.accent', query || prefs.pinned || prefs.source !== 'all' || prefs.origin ? 'Nothing here' : 'No images yet'),
@@ -333,19 +283,19 @@ export function artifactsScreen({ navigate }) {
     renderBulk();
   }
 
-  function replace(item, next) {
+  function replace(key, next) {
     const s = list.state;
-    const at = s.items.indexOf(item);
+    const at = s.items.findIndex((item) => pinKey(item) === key);
     if (at === -1) return;
-    tiles.delete(keyOf(item));
-    checked.delete(keyOf(item));
-    if (next) {
+    const rowKey = keyOf(s.items[at]);
+    tiles.delete(rowKey);
+    checked.delete(rowKey);
+    if (next && (!prefs.pinned || next.pin)) {
       // A pin of a linked instance's image is a copy here: it stands where that image stood.
       s.items.splice(at, 1, next);
     } else {
       s.items.splice(at, 1);
     }
-    render();
   }
 
   // --- the bulk bar ------------------------------------------------------------------------
@@ -355,65 +305,163 @@ export function artifactsScreen({ navigate }) {
     el.classList.toggle('selecting', items.length > 0);
     bulk.hidden = !items.length;
     if (bulk.hidden) return;
-    const pinnable = items.filter((i) => !i.pin);
-    const pinned = items.filter((i) => i.pin);
+    const available = items.filter((item) => !pinPending(pinKey(item)));
+    const pinnable = available.filter((i) => !i.pin);
+    const pinned = available.filter((i) => i.pin);
     clear(bulk).append(
       h('span.lib-bulk-count', `${items.length} selected`),
       h('button.mini.primary', { type: 'button', onclick: () => useInNextPrompt(items, navigate) }, icon('arrowRight', 13), 'Use in next prompt'),
       h('span.lib-bulk-sep'),
-      h('button.mini', { type: 'button', disabled: !pinnable.length, onclick: () => bulkPin(pinnable) }, icon('pin', 13), 'Pin'),
-      h('button.mini', { type: 'button', disabled: !pinned.length, onclick: () => bulkUnpin(pinned) }, 'Unpin'),
+      h('button.mini', { type: 'button', disabled: bulkSaving || !pinnable.length, onclick: () => saveSelection(pinnable, true) }, icon('pin', 13), 'Pin'),
+      h('button.mini', { type: 'button', disabled: bulkSaving || !pinned.length, onclick: () => saveSelection(pinned, false) }, 'Unpin'),
       h('button.att-x', { type: 'button', title: 'Clear selection', 'aria-label': 'Clear selection', onclick: () => { checked.clear(); tiles.clear(); render(); } }, icon('x', 13)));
   }
 
-  async function bulkPin(items) {
-    for (const item of items) {
-      try {
-        replace(item, await pin(item));
-      } catch (err) {
-        toast(err.message, { error: true });
-        return;
+  async function saveSelection(items, pinned) {
+    if (bulkSaving) return;
+    bulkSaving = true;
+    renderBulk();
+    try {
+      const orphans = pinned ? 0 : items.filter((i) => !i.live).length;
+      if (orphans) {
+        const ok = await dialog({
+          title: `Unpin ${plural(items.length, 'image')}?`,
+          body: `${plural(orphans, 'of them has', 'of them have')} no conversation left: unpinning deletes ${orphans === 1 ? 'it' : 'them'} for good.`,
+          confirm: 'Unpin', danger: true,
+        });
+        if (!ok || gone) return;
       }
+      for (const item of items) await savePin(item, pinned);
+      announce(pinned ? 'Pinned to the artifact library' : 'Unpinned');
+    } catch (err) {
+      if (!gone) toast(err.message, { error: true });
+    } finally {
+      bulkSaving = false;
+      if (!gone) renderBulk();
     }
-  }
-
-  async function bulkUnpin(items) {
-    const orphans = items.filter((i) => !i.live).length;
-    if (orphans) {
-      const ok = await dialog({
-        title: `Unpin ${plural(items.length, 'image')}?`,
-        body: `${plural(orphans, 'of them has', 'of them have')} no conversation left: unpinning deletes ${orphans === 1 ? 'it' : 'them'} for good.`,
-        confirm: 'Unpin', danger: true,
-      });
-      if (!ok) return;
-    }
-    for (const item of items) {
-      try {
-        await api.unpin(item.pin.id);
-        replace(item, item.live ? { ...item, pin: null } : null);
-      } catch (err) {
-        toast(err.message, { error: true });
-        return;
-      }
-    }
-    announce('Unpinned');
   }
 
   // --- one image -----------------------------------------------------------------------------
 
   function openDetail(item) {
-    modal((close) => detailDialog(item, {
-      close,
-      onUse: (edit) => { close(); useInNextPrompt([item], navigate, { edit }); },
-      onOpen: () => { close(); openConversation(item, navigate); },
-      onChange: (next) => { replace(item, next); close(); if (next) openDetail(next); },
-    }));
+    closeDetail();
+    const session = { item, key: pinKey(item), confirming: false };
+    session.layer = modal(() => h('div.dialog.blueprint.art-detail', { role: 'dialog', 'aria-modal': 'true' }), {
+      onDismiss: () => closeDetail(session),
+    });
+    detail = session;
+    drawDetail(session);
+  }
+
+  function closeDetail(session = detail) {
+    if (!session || detail !== session) return;
+    detail = null;
+    session.layer.close();
+  }
+
+  function drawDetail(session) {
+    const { item, layer } = session;
+    const close = () => closeDetail(session);
+    session.pinFields = item.pin && !item.origin.link_id ? makePinFields(session) : null;
+    keepFocus(layer.el, () => {
+      session.pinButton = drawDetailDialog(layer.el, item, {
+        close, pinFields: session.pinFields?.el,
+        onUse: (edit) => { close(); useInNextPrompt([item], navigate, { edit }); },
+        onOpen: () => { close(); openConversation(item, navigate); },
+        onPin: () => togglePin(session),
+      });
+      syncPinButton(session);
+    });
+  }
+
+  function syncPinButton(session) {
+    session.pinButton.disabled = session.confirming || pinPending(session.key);
+  }
+
+  function makePinFields(session) {
+    const { key, item: { pin: { id } } } = session;
+    const editor = pinEditorFor(id);
+    const isActive = () => detail?.key === key && detail.item.pin?.id === id && !pinPending(key);
+    const { bindDraft } = bindCardDrafts(editor, {
+      isActive,
+      write: async (patch) => (await api.updatePin(id, patch)).pin,
+      async finishSave(request, { retry }) {
+        try {
+          publishPinMetadata(key, await request);
+          if (isActive()) announce('Saved');
+        } catch (err) {
+          if (isActive()) toast(err.message, {
+            error: true, action: retry.available() ? { label: 'Retry', onclick: retry.run } : null,
+          });
+        }
+      },
+    });
+    return pinEditor(session.item, bindDraft, editor);
+  }
+
+  async function togglePin(session) {
+    if (detail !== session || session.confirming || pinPending(session.key)) return;
+    const { item } = session;
+    const pinned = !item.pin;
+    if (!pinned && !item.live) {
+      session.confirming = true;
+      syncPinButton(session);
+      const ok = await dialog({
+        title: 'Unpin this image?',
+        body: 'Its conversation is gone: the pin is the only copy left, and it is deleted with it.',
+        confirm: 'Unpin and delete', danger: true,
+      });
+      if (detail !== session) return;
+      session.confirming = false;
+      syncPinButton(session);
+      if (!ok) return;
+    }
+    try {
+      await savePin(item, pinned);
+      announce(pinned ? 'Pinned to the artifact library' : 'Unpinned');
+    } catch (err) {
+      if (detail === session) toast(err.message, { error: true });
+    }
+  }
+
+  function onPinSave(key, result) {
+    const session = detail?.key === key ? detail : null;
+    if (result?.pin) {
+      const { pin } = result;
+      const row = list.state.items.find((item) => pinKey(item) === key && item.pin?.id === pin.id);
+      if (row) row.pin = pin;
+      if (session?.item.pin?.id === pin.id) {
+        session.item.pin = pin;
+        syncDetailTitle(session.layer.el, session.item);
+        session.pinFields?.sync(pin);
+      }
+      renderAfterPinSave();
+    } else if (result) {
+      const { next } = result;
+      replace(key, next);
+      renderAfterPinSave();
+      if (session) {
+        if (next) {
+          session.item = next;
+          drawDetail(session);
+        } else closeDetail(session);
+      }
+    } else {
+      renderBulk();
+      if (session) syncPinButton(session);
+    }
+  }
+
+  function renderAfterPinSave() {
+    // A first page already in flight can still contain the state before the save.
+    if (list.state.loading && !list.state.items.length && debounce === null) reload();
+    else render();
   }
 
   // --- wiring ------------------------------------------------------------------------------
 
   const observer = new IntersectionObserver((entries) => {
-    if (entries.some((e) => e.isIntersecting)) loadMore();
+    if (entries.some((e) => e.isIntersecting)) void loadMore();
   }, { root: scroller, rootMargin: '900px 0px' });
   observer.observe(sentinel);
   let lastCols = 0;
@@ -429,13 +477,16 @@ export function artifactsScreen({ navigate }) {
   };
   document.addEventListener('keydown', onSlash);
 
-  render();
-  loadMore();
+  const stopWatchingPins = watchPinSaves(onPinSave);
+  void loadMore();
   return {
     el,
     destroy() {
       gone = true;
+      closeDetail();
+      stopWatchingPins();
       clearTimeout(debounce);
+      list.cancel();
       observer.disconnect();
       resize.disconnect();
       document.removeEventListener('keydown', onSlash);
@@ -446,8 +497,8 @@ export function artifactsScreen({ navigate }) {
 }
 
 /** One image: big, with how it was made and where it is, and what can be done with it. */
-function detailDialog(item, { close, onUse, onOpen, onChange }) {
-  const img = h('img.art-detail-pic', { alt: titleOf(item) });
+function drawDetailDialog(box, item, { close, onUse, onOpen, onPin, pinFields }) {
+  const img = h('img.art-detail-pic');
   setLibraryImage(img, item);
   const g = item.generation;
   const r = g?.resolved ?? {};
@@ -473,21 +524,13 @@ function detailDialog(item, { close, onUse, onOpen, onChange }) {
       item.copies > 1 && `${item.copies} copies`].filter(Boolean).join(' · ')
     : ['its conversation is gone', item.pin?.source_instance_name && `from ${item.pin.source_instance_name}`].filter(Boolean).join(' · '));
 
-  const pinFields = item.pin && !item.origin.link_id ? pinEditor(item) : null;
   const pinBtn = h('button.btn.btn-secondary', {
-    type: 'button',
-    onclick: async () => {
-      try {
-        onChange(item.pin ? await unpin(item) : await pin(item));
-      } catch (err) {
-        toast(err.message, { error: true });
-      }
-    },
+    type: 'button', dataset: { key: 'pin' }, onclick: onPin,
   }, icon('pin', 14), item.pin ? 'Unpin' : 'Pin');
-  return h('div.dialog.blueprint.art-detail', { role: 'dialog', 'aria-modal': 'true', 'aria-label': titleOf(item) },
+  append(clear(box), [
     corners(),
     h('div.art-detail-head',
-      h('div.dialog-title', truncate(titleOf(item), 80)),
+      h('div.dialog-title'),
       h('span.spacer'),
       iconButton('x', 'Close', () => close(), 16)),
     h('div.art-detail-body',
@@ -502,32 +545,42 @@ function detailDialog(item, { close, onUse, onOpen, onChange }) {
       pinBtn,
       h('span.spacer'),
       item.kind === 'image' && h('button.btn.btn-secondary', { type: 'button', onclick: () => onUse(true) }, icon('pencil', 14), 'Edit in next prompt'),
-      h('button.btn.btn-primary', { type: 'button', onclick: () => onUse(false) }, icon('arrowRight', 14), 'Use in next prompt')));
+      h('button.btn.btn-primary', { type: 'button', onclick: () => onUse(false) }, icon('arrowRight', 14), 'Use in next prompt')),
+  ]);
+  syncDetailTitle(box, item);
+  return pinBtn;
+}
+
+function syncDetailTitle(box, item) {
+  const title = titleOf(item);
+  box.setAttribute('aria-label', title);
+  box.querySelector('.dialog-title').textContent = truncate(title, 80);
+  box.querySelector('.art-detail-pic').alt = title;
 }
 
 /** A pin's name and notes, saved as you leave each field. */
-function pinEditor(item) {
-  const save = async (patch) => {
-    try {
-      const next = await api.updatePin(item.pin.id, patch);
-      Object.assign(item, { pin: next.pin });
-      announce('Saved');
-    } catch (err) {
-      toast(err.message, { error: true });
-    }
-  };
+function pinEditor(item, bindDraft, editor) {
   const name = h('input.input', {
-    value: item.pin.name ?? '', placeholder: 'A name for it', maxlength: 200, 'aria-label': 'Pin name',
-    onchange: () => save({ name: name.value }),
-    onkeydown: (e) => { if (e.key === 'Enter') name.blur(); },
+    placeholder: 'A name for it', maxlength: 200, 'aria-label': 'Pin name', dataset: { key: 'name' },
+    onkeydown: (e) => { if (e.key === 'Enter' && !e.isComposing) name.blur(); },
   });
   const notes = h('textarea.input.lib-notes', {
-    placeholder: 'Notes', maxlength: 4000, 'aria-label': 'Pin notes',
-    onchange: () => save({ notes: notes.value }),
+    placeholder: 'Notes', maxlength: 4000, 'aria-label': 'Pin notes', dataset: { key: 'notes' },
   });
-  notes.value = item.pin.notes ?? '';
-  return h('div.art-pin-fields', h('span.eyebrow', 'Pinned'), name, notes,
-    h('span.tray-hint', `kept ${ago(item.pin.pinned_at)}${item.live ? '' : ' · the only copy left'}`));
+  const fields = { name, notes };
+  for (const [field, input] of Object.entries(fields)) {
+    bindDraft(input, () => item.pin[field], (value) => ({ [field]: value }));
+  }
+  return {
+    el: h('div.art-pin-fields', h('span.eyebrow', 'Pinned'), name, notes,
+      h('span.tray-hint', `kept ${ago(item.pin.pinned_at)}${item.live ? '' : ' · the only copy left'}`)),
+    sync(pin) {
+      for (const [field, input] of Object.entries(fields)) {
+        const value = editor.value(field, pin[field] ?? '');
+        if (input.value !== value) input.value = value;
+      }
+    },
+  };
 }
 
 function copy(text) {
@@ -543,25 +596,29 @@ function copy(text) {
 /**
  * The library as a dialog: pick up to `room` images, in order; onPick(items) gets them.
  * Masks are offered behind a toggle, since a mask goes with an image it was painted for.
+ * The returned close function dismisses the picker and cancels its page request.
  */
-export function libraryPicker({ room = MAX_ATTACHMENTS, onPick }) {
+export function libraryPicker({ room = MAX_ATTACHMENTS, onPick, onClose = () => {} }) {
   let query = '';
   let kind = 'image';
   let debounce = null;
-  let run = 0;
-  let list = pager(() => ({ kind, q: query }));
+  let closed = false;
+  let list = createArtifactPager({ kind, q: query });
   const chosen = [];
   const keys = () => chosen.map(keyOf);
 
   const grid = h('div.lib-pick-grid.art-pick-grid');
   const status = h('div.art-pick-status');
-  const moreBtn = h('button.btn-line', { type: 'button', hidden: true, onclick: () => load() }, 'Load more');
+  const moreBtn = h('button.btn-line', {
+    type: 'button', hidden: true, onclick: () => load({ retry: !!list.state.error }),
+  }, 'Load more');
   const addBtn = h('button.btn.btn-primary', { type: 'button', disabled: true }, 'Add');
   const search = h('input.search-input', {
     type: 'search', placeholder: 'Search prompts, files, titles', 'aria-label': 'Search the artifact library',
     oninput: () => {
       clearTimeout(debounce);
-      debounce = setTimeout(() => { query = search.value.trim(); restart(); }, SEARCH_DEBOUNCE_MS);
+      list.cancel();
+      debounce = setTimeout(restart, SEARCH_DEBOUNCE_MS);
     },
   });
   const kindBtn = (value, word) => h('button.pick', {
@@ -571,17 +628,22 @@ export function libraryPicker({ room = MAX_ATTACHMENTS, onPick }) {
   const kinds = h('div.tray-seg.small', { role: 'group', 'aria-label': 'Kind' }, kindBtn('image', 'Images'), kindBtn('mask', 'Masks'));
 
   function restart() {
-    run += 1;
-    list = pager(() => ({ kind, q: query }));
-    render();
-    load();
+    clearTimeout(debounce);
+    debounce = null;
+    query = search.value.trim();
+    list.cancel();
+    list = createArtifactPager({ kind, q: query });
+    void load();
   }
 
-  async function load() {
-    const mine = run;
+  async function load({ retry = false } = {}) {
+    const mine = list;
+    const { loading, done, error } = mine.state;
+    if (closed || debounce !== null || loading || done || (error && !retry)) return;
+    const pending = mine.more({ retry });
     render();
-    await list.more();
-    if (mine === run) render();
+    await pending;
+    if (!closed && list === mine && debounce === null) render();
   }
 
   function toggle(item) {
@@ -625,13 +687,30 @@ export function libraryPicker({ room = MAX_ATTACHMENTS, onPick }) {
     ].filter(Boolean));
     moreBtn.hidden = s.done;
     moreBtn.disabled = !!s.loading;
+    moreBtn.textContent = s.error ? 'Retry' : 'Load more';
     addBtn.disabled = !chosen.length;
     addBtn.textContent = chosen.length ? `Add ${plural(chosen.length, 'image')}` : 'Add';
   }
 
-  modal((close) => {
-    addBtn.onclick = () => { close(); onPick(chosen.slice()); };
-    return h('div.dialog.blueprint.lib-pick-dialog.art-picker', { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'From the artifact library' },
+  function dispose() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(debounce);
+    list.cancel();
+    onClose();
+  }
+
+  function closePicker() {
+    dispose();
+    layer.close();
+  }
+
+  addBtn.onclick = () => {
+    if (closed) return;
+    closePicker();
+    onPick(chosen.slice());
+  };
+  const layer = modal(() => h('div.dialog.blueprint.lib-pick-dialog.art-picker', { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'From the artifact library' },
       corners(),
       h('div.art-picker-head',
         h('div.dialog-title', 'From the artifact library'),
@@ -642,8 +721,9 @@ export function libraryPicker({ room = MAX_ATTACHMENTS, onPick }) {
       grid,
       status,
       h('div.art-picker-more', moreBtn),
-      h('div.dialog-actions', h('button.btn.btn-secondary', { type: 'button', onclick: () => close() }, 'Cancel'), addBtn));
-  });
+      h('div.dialog-actions', h('button.btn.btn-secondary', { type: 'button', onclick: closePicker }, 'Cancel'), addBtn)),
+  { onDismiss: dispose });
   search.focus();
-  load();
+  void load();
+  return closePicker;
 }

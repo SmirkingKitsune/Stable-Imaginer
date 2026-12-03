@@ -41,7 +41,8 @@ that names a backend but no agent runs as before, without one.
 
 import asyncio
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -50,7 +51,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from imaginer.agents.library import AgentLibrary, Persona
-from imaginer.backends.base import ChatRequest, LLMBackend
+from imaginer.backends.base import ChatRequest, LLMBackend, closing_chat_stream
 from imaginer.backends.registry import BackendRegistry, Lease
 from imaginer.core.clock import utcnow
 from imaginer.core.config import OrchestrationConfig
@@ -99,10 +100,29 @@ log = get_logger(__name__)
 IMAGE_TOOLS = frozenset({"generate_image", "edit_image"})  # what the quality check reviews
 
 
+@dataclass(frozen=True)
+class ReviewUnavailable:
+    reason: str
+
+
+type _ImageReview = LLMBackend | ReviewUnavailable | None
+
+
+def _image_review(lease: Lease[LLMBackend] | None, *, enabled: bool) -> _ImageReview:
+    if not enabled:
+        return None
+    if lease is None:
+        return ReviewUnavailable("no chat engine that can see images is ready")
+    if Capability.VISION_IN not in lease.backend.capabilities():
+        return ReviewUnavailable(f"{lease.backend.name} can't see images")
+    return lease.backend
+
+
 @dataclass
 class _TurnState:
     message_ids: list[str]
     leaf_id: str  # the branch's newest message: the next one stored follows it
+    image_review: _ImageReview
     streaming_id: str | None = None  # assistant message currently being streamed
     assembler: MessageAssembler = field(default_factory=MessageAssembler)
     assistant_id: str | None = None  # last assistant message
@@ -112,10 +132,7 @@ class _TurnState:
     mode: PromptMode = PromptMode.CHAT
     raw_call: dict[str, Any] | None = None  # raw mode: the call to store and run, no LLM
     force_tool: bool = False  # interpret mode: the next round must call a tool
-    qa: bool = False  # check every image this turn makes
     request: str = ""  # the user's words, for the quality check
-    reviewer: LLMBackend | None = None  # the vision LLM that checks; None: checks are skipped
-    qa_skip: str | None = None  # why there is no reviewer
     persona: Persona | None = None  # the agent answering, if any
     only_tools: frozenset[str] | None = None  # offer just these tools, and require a call
 
@@ -228,43 +245,32 @@ class TurnRunner:
                     )
                 required.add(Capability.TOOLS)
             lease = await self._registry.chat_backend(backend, require=required)
-        try:
-            if body.image_options is not None and body.image_options.backend is not None:
-                self._registry.validate_image_backend(body.image_options.backend)
-            if body.image_options is not None and body.image_options.preset is not None:
-                self._registry.validate_image_preset(
-                    body.image_options.preset, body.image_options.backend
-                )
-            if body.image_options is not None and body.image_options.mask is not None:
-                await self._check_mask(conversation_id, body.image_options.mask)
 
-            channel = self._turns.open(conversation_id)
-            try:
-                user_message = await self._store_user_message(
-                    conversation_id, body, persona.agent_id if persona is not None else None
-                )
-            except BaseException:
-                self._turns.release(channel)
-                raise
-        except BaseException:
-            if lease is not None:
-                lease.release()
-            raise
-        await channel.publish(EventType.MESSAGE, MessageEventData(message=user_message))
-        state = _TurnState(
-            message_ids=[user_message.id],
-            leaf_id=user_message.id,
-            image_options=options,
-            mode=body.mode,
-            raw_call=raw_call,
-            force_tool=body.mode is PromptMode.INTERPRET or only_tools is not None,
-            request=mentions.for_llm(body.content),
-            persona=persona,
-            only_tools=only_tools,
+        async def prepare() -> tuple[dto.Message, _TurnState]:
+            user_message = await self._store_user_message(
+                conversation_id, body, persona.agent_id if persona is not None else None
+            )
+            return user_message, _TurnState(
+                message_ids=[user_message.id],
+                leaf_id=user_message.id,
+                image_review=_image_review(lease, enabled=qa),
+                image_options=options,
+                mode=body.mode,
+                raw_call=raw_call,
+                force_tool=body.mode is PromptMode.INTERPRET or only_tools is not None,
+                request=mentions.for_llm(body.content),
+                persona=persona,
+                only_tools=only_tools,
+            )
+
+        return await self._launch(
+            conversation_id,
+            lease,
+            prepare,
+            image_backend=options.backend if options else None,
+            preset=options.preset if options else None,
+            mask=options.mask if options else None,
         )
-        self._set_reviewer(state, lease, qa=qa)
-        channel.task = self._start(channel, lease, state)
-        return channel
 
     def _raw_call(self, prompt: str, attached: list[orm.Artifact]) -> dict[str, Any]:
         """The tool call a raw message stands for: an edit of its attached images (in
@@ -290,18 +296,6 @@ class TurnRunner:
         except ImaginerError as exc:
             log.info("qa.no_reviewer", detail=exc.detail)
             return None
-
-    @staticmethod
-    def _set_reviewer(state: _TurnState, lease: Lease[LLMBackend] | None, *, qa: bool) -> None:
-        state.qa = qa
-        if not qa:
-            return
-        if lease is None:
-            state.qa_skip = "no chat engine that can see images is ready"
-        elif Capability.VISION_IN not in lease.backend.capabilities():
-            state.qa_skip = f"{lease.backend.name} can't see images"
-        else:
-            state.reviewer = lease.backend
 
     async def _check_mask(self, conversation_id: str, label: str) -> None:
         async with self._db.session() as session:
@@ -352,54 +346,67 @@ class TurnRunner:
             lease = await self._registry.chat_backend(
                 backend, require={Capability.CHAT, Capability.STREAM}
             )
-        try:
-            if options is not None and options.backend is not None:
-                self._registry.validate_image_backend(options.backend)
 
-            channel = self._turns.open(conversation_id)
-            try:
-                attempt = await self._store_tool_placeholder(
-                    conversation_id, result.parent_id, call
-                )
-            except BaseException:
-                self._turns.release(channel)
-                raise
-        except BaseException:
-            if lease is not None:
-                lease.release()
-            raise
-        await channel.publish(EventType.MESSAGE, MessageEventData(message=attempt))
-        log.info("tool.retry", tool_call_id=call["id"], retry_of=result.id)
-        state = _TurnState(
-            message_ids=[attempt.id],
-            leaf_id=attempt.id,
-            assistant_id=caller.id,
-            pending_calls=[_reseeded(call)],
-            image_options=options,
-            placeholders={call["id"]: attempt.id},
-            mode=mode,
-            request=mentions.for_llm(asked_for),
-            persona=persona,
+        async def prepare() -> tuple[dto.Message, _TurnState]:
+            attempt = await self._store_tool_placeholder(conversation_id, result.parent_id, call)
+            log.info("tool.retry", tool_call_id=call["id"], retry_of=result.id)
+            return attempt, _TurnState(
+                message_ids=[attempt.id],
+                leaf_id=attempt.id,
+                image_review=_image_review(lease, enabled=qa),
+                assistant_id=caller.id,
+                pending_calls=[_reseeded(call)],
+                image_options=options,
+                placeholders={call["id"]: attempt.id},
+                mode=mode,
+                request=mentions.for_llm(asked_for),
+                persona=persona,
+            )
+
+        return await self._launch(
+            conversation_id, lease, prepare, image_backend=options.backend if options else None
         )
-        self._set_reviewer(state, lease, qa=qa)
-        channel.task = self._start(channel, lease, state)
-        return channel
 
     # --- the turn -------------------------------------------------------------
 
-    def _start(
-        self, channel: TurnChannel, lease: Lease[LLMBackend] | None, state: _TurnState
-    ) -> asyncio.Task[None]:
-        """Run the turn. It holds the chat backend's lease until it ends, however it ends
-        (even cancelled before it starts), so a reconfigure can't close it mid-turn. A raw
-        turn may have no chat backend at all."""
-        backend = lease.backend if lease is not None else None
-        task = asyncio.create_task(
-            self._run(channel, backend, state), name=f"turn-{channel.turn_id}"
-        )
-        if lease is not None:
-            task.add_done_callback(lambda _: lease.release())
-        return task
+    async def _launch(
+        self,
+        conversation_id: str,
+        lease: Lease[LLMBackend] | None,
+        prepare: Callable[[], Awaitable[tuple[dto.Message, _TurnState]]],
+        *,
+        image_backend: str | None,
+        preset: str | None = None,
+        mask: str | None = None,
+    ) -> TurnChannel:
+        async with AsyncExitStack() as cleanup:
+            if lease is not None:
+                cleanup.callback(lease.release)
+            if image_backend is not None:
+                self._registry.validate_image_backend(image_backend)
+            if preset is not None:
+                self._registry.validate_image_preset(preset, image_backend)
+            if mask is not None:
+                await self._check_mask(conversation_id, mask)
+
+            channel = self._turns.open(conversation_id)
+            cleanup.callback(self._turns.release, channel)
+            cleanup.push_async_callback(channel.close)
+            first, state = await prepare()
+            await channel.publish(EventType.MESSAGE, MessageEventData(message=first))
+
+            async def run() -> None:
+                async with cleanup.pop_all():
+                    await self._run(channel, lease.backend if lease is not None else None, state)
+
+            # Enter the worker's cancellation handler before handing the channel to callers.
+            channel.task = asyncio.Task(
+                run(),
+                loop=asyncio.get_running_loop(),
+                name=f"turn-{channel.turn_id}",
+                eager_start=True,
+            )
+        return channel
 
     async def _run(
         self, channel: TurnChannel, backend: LLMBackend | None, state: _TurnState
@@ -413,12 +420,14 @@ class TurnRunner:
             log.info(
                 "turn.started",
                 mode=state.mode.value,
-                qa=state.qa,
+                qa=state.image_review is not None,
                 backend=backend.name if backend else None,
                 model=backend.model if backend else None,
                 agent=agent_id,
             )
             try:
+                # Leave the first message as the only event until the caller has the channel.
+                await asyncio.sleep(0)
                 if state.mode is PromptMode.RAW:
                     await self._raw(channel, state)
                 else:
@@ -438,8 +447,6 @@ class TurnRunner:
             finally:
                 if agent_id is not None and self._agents is not None:
                     self._agents.turn_ended(agent_id)
-                await channel.close()
-                self._turns.release(channel)
 
     async def _loop(self, channel: TurnChannel, backend: LLMBackend, state: _TurnState) -> None:
         capabilities = backend.capabilities()
@@ -449,7 +456,11 @@ class TurnRunner:
         guidance = [tool.guidance for tool in tools]
         if tools and state.mode in MODE_GUIDANCE:
             guidance.append(MODE_GUIDANCE[state.mode])
-        if tools and state.reviewer is not None:
+        if (
+            tools
+            and state.image_review is not None
+            and not isinstance(state.image_review, ReviewUnavailable)
+        ):
             guidance.append(QA_GUIDANCE)
         if tools and self._prompt_hints is not None:
             chosen = state.image_options.backend if state.image_options is not None else None
@@ -521,15 +532,18 @@ class TurnRunner:
         state.assembler = MessageAssembler()
         state.message_ids.append(assistant.id)
         await channel.publish(EventType.MESSAGE, MessageEventData(message=assistant))
-        async for delta in backend.chat_stream(request):
-            state.assembler.add(delta)
-            if delta.content or delta.reasoning:
-                await channel.publish(
-                    EventType.DELTA,
-                    DeltaEventData(
-                        message_id=assistant.id, content=delta.content, reasoning=delta.reasoning
-                    ),
-                )
+        async with closing_chat_stream(backend, request) as stream:
+            async for delta in stream:
+                state.assembler.add(delta)
+                if delta.content or delta.reasoning:
+                    await channel.publish(
+                        EventType.DELTA,
+                        DeltaEventData(
+                            message_id=assistant.id,
+                            content=delta.content,
+                            reasoning=delta.reasoning,
+                        ),
+                    )
         if state.assembler.finish_reason is None:
             # A finished answer says why it stopped; one that just ends was cut off, and
             # must not be stored as complete.
@@ -555,18 +569,19 @@ class TurnRunner:
             outcome = await self._execute(channel, state, call, sampler)
             result = await self._store_tool_result(channel, state, call, outcome)
             name = call["function"]["name"]
-            if not state.qa or name not in IMAGE_TOOLS or not outcome.artifact_ids:
+            image_review = state.image_review
+            if image_review is None or name not in IMAGE_TOOLS or not outcome.artifact_ids:
                 return
             if not outcome.ok:  # partial images from a failed job are not worth a check
                 return
-            if state.reviewer is None:
-                review = Review(status="skipped", detail=state.qa_skip)
+            if isinstance(image_review, ReviewUnavailable):
+                review = Review(status="skipped", detail=image_review.reason)
             else:
                 await self._publish_qa(channel, result, {"status": "checking"})
                 subject = _subject(
                     channel.conversation_id, state, call, outcome, self._preset_pins(state, name)
                 )
-                review = await self._qa.review(state.reviewer, subject)
+                review = await self._qa.review(image_review, subject)
             redo = review.status == "redo" and len(earlier) < self._config.qa.max_retries
             await self._record_qa(channel, result, outcome, _qa_record(review, earlier, redo))
             if not redo:

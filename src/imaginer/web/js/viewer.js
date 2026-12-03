@@ -28,8 +28,10 @@ import { convHash, linkOf } from './origin.js';
 import { promptBar } from './promptbar.js';
 import {
   agentOf, agentOfMessage, attacherOf, branchAt, byLabel, cancelJob, currentBranch, editEngine, ensureLoaded, imageEngine,
-  images, lineageOf, maskHint, on, onPath, pathOf, retry, running, select, send, stop,
+  images, isJobCancelling, lineageOf, maskHint, on, onPath, pathOf, retry, running, select, send, stop,
 } from './store.js';
+import { createComparison } from './viewer-comparison.js';
+import { createViewerFollow } from './viewer-follow.js';
 
 const SOURCE_WORD = { upload: 'upload', generated: 'generated', edited: 'edited', derived: 'derived' };
 const STEPS = [0.5, 1, 2, 4]; // zoom levels besides fit
@@ -61,12 +63,13 @@ function sideOpenAtStart() {
 export function viewerScreen({ id, label, navigate }) {
   let c = null;
   let current = null; // artifact on stage
+  let routeHash = location.hash;
+  const follow = createViewerFollow(label);
   const chat = convHash(id, 'chat');
 
   // zoom: null = fit, else image px → screen px. pan: offset of the image centre, screen px.
   const view = { zoom: null, panX: 0, panY: 0, w: 0, h: 0 };
-  // compare: null, or {before: artifact | null (picking one), mode: 'slider' | 'side', split}
-  let compare = null;
+  const comparison = createComparison({ loadSource: editSource, onSource: renderComparison });
   let drag = null; // {kind: 'split'} | {kind: 'pan', x, y, px, py} | {kind: 'swipe'}
   let pinch = null; // two fingers down: {p, d0, z0, mx, my, px, py} as the pinch began
   const pointers = new Map(); // pointerId → {x, y, x0, y0} while down on a stage
@@ -211,6 +214,7 @@ export function viewerScreen({ id, label, navigate }) {
 
   /** One pane, or before and after side by side ("before" first). */
   function arrangePanes() {
+    const compare = comparison.state;
     const sideBySide = !!compare?.before && compare.mode === 'side';
     side.el.hidden = !sideBySide;
     panes.classList.toggle('side', sideBySide);
@@ -231,7 +235,7 @@ export function viewerScreen({ id, label, navigate }) {
   const fitZoom = () => (current?.width && view.w ? Math.min(view.w / current.width, view.h / current.height) : 1);
   const zoomOf = () => view.zoom ?? fitZoom();
   const isFit = () => view.zoom == null || Math.abs(view.zoom - fitZoom()) < 0.001;
-  const isSlider = () => !!compare?.before && compare.mode === 'slider';
+  const isSlider = () => !!comparison.state?.before && comparison.state.mode === 'slider';
 
   function overflows() {
     const z = zoomOf();
@@ -273,6 +277,7 @@ export function viewerScreen({ id, label, navigate }) {
   /** Position the images for the current zoom and pan; refresh the bar, minimap and note. */
   function paint() {
     if (!current) return;
+    const compare = comparison.state;
     const z = zoomOf();
     const w = current.width * z;
     const hgt = current.height * z;
@@ -321,6 +326,7 @@ export function viewerScreen({ id, label, navigate }) {
   // --- compare (design 5b) ----------------------------------------------------------
 
   function paintCompare() {
+    const compare = comparison.state;
     const on = !!compare;
     const ready = on && compare.before;
     compareBtn.classList.toggle('on', on);
@@ -366,56 +372,46 @@ export function viewerScreen({ id, label, navigate }) {
     }
   }
 
-  async function toggleCompare(force = !compare) {
-    if (!force) {
-      compare = null;
-      fit();
-      renderReel();
-      return;
-    }
-    compare = { before: null, mode: compare?.mode ?? 'slider', split: 50 };
-    const target = current;
-    const before = await editSource(target);
-    if (current !== target || !compare) return;
-    if (before) setBefore(before);
-    else {
-      // The reel is where "before" gets picked.
-      if (!sideOpen) setSide(true, { remember: false });
-      paint();
-      renderReel();
-    }
+  function toggleCompare() {
+    if (!current) return;
+    comparison.toggle(current);
+    renderComparison();
   }
 
-  function setBefore(artifact) {
-    compare.before = artifact;
-    setImage(main.under, artifact);
-    setImage(side.pic, artifact);
+  function renderComparison() {
+    const compare = comparison.state;
+    if (compare?.before) {
+      setImage(main.under, compare.before);
+      setImage(side.pic, compare.before);
+    } else if (compare && !compare.loading && !sideOpen) {
+      // The reel is where "before" gets picked.
+      setSide(true, { remember: false });
+    }
     fit();
     renderReel();
   }
 
   function setMode(mode) {
-    if (!compare) return;
-    compare.mode = mode;
+    comparison.setMode(mode);
     fit();
   }
 
   async function editSource(artifact) {
-    if (artifact.source !== 'edited') return null;
     const lineage = await lineageOf(c, artifact.id);
     const src = lineage?.parents.find((p) => p.relation === 'edit_source');
     return src ? c.artifacts.get(src.artifact_id) ?? byLabel(c, src.label) : null;
   }
 
   function moveSplit(clientX) {
+    if (!isSlider()) return;
     const r = main.el.getBoundingClientRect();
-    compare.split = Math.max(2, Math.min(98, ((clientX - r.left) / r.width) * 100));
+    comparison.setSplit(((clientX - r.left) / r.width) * 100);
     paintCompare();
   }
 
   function nearLine(clientX) {
     const r = main.el.getBoundingClientRect();
-    return Math.abs(clientX - (r.left + (r.width * compare.split) / 100)) <= LINE_GRAB;
+    return Math.abs(clientX - (r.left + (r.width * comparison.state.split) / 100)) <= LINE_GRAB;
   }
 
   // --- pointer: drag to pan, pinch and wheel to zoom, the divider, double tap -----------
@@ -544,7 +540,7 @@ export function viewerScreen({ id, label, navigate }) {
 
   // --- the image shown ---------------------------------------------------------------
 
-  async function show(artifact, { quiet = false } = {}) {
+  async function show(artifact) {
     const changed = current?.id !== artifact.id;
     current = artifact;
     for (const b of actions.querySelectorAll('button')) b.disabled = false;
@@ -566,18 +562,10 @@ export function viewerScreen({ id, label, navigate }) {
       view.zoom = null;
       view.panX = 0;
       view.panY = 0;
-      if (compare) {
-        // Keep comparing when the next image is an edit too; otherwise stop.
-        compare = artifact.source === 'edited' ? { ...compare, before: null } : null;
-        if (compare) toggleCompare(true);
-      }
+      comparison.follow(artifact);
     }
     fit();
     renderBranch();
-    if (!quiet) renderReel();
-    if (location.hash !== convHash(id, artifact.label)) {
-      history.replaceState(null, '', convHash(id, artifact.label));
-    }
     if (artifact.source === 'edited') {
       const lineage = await lineageOf(c, artifact.id);
       if (current !== artifact || !lineage) return;
@@ -600,16 +588,16 @@ export function viewerScreen({ id, label, navigate }) {
   }
 
   /** The reel is a listbox (design 7a): one tab stop, the shown image is its active option. */
-  function renderReel() {
+  function renderReel(all = images(c)) {
     clear(reel);
+    const beforeId = comparison.state?.before?.id;
     const shown = onPath(c);
-    const all = images(c);
     const live = phase?.kind === 'painting' ? phase : null;
     reelCount.textContent = live ? `${plural(all.length, 'image')} · ${live.left} painting` : `Images · ${all.length}`;
     if (!all.length && !live) reel.append(h('div.reel-empty', { 'aria-hidden': 'true' }));
     for (const a of all) {
       const selected = a.id === current?.id;
-      const before = compare?.before?.id === a.id;
+      const before = beforeId === a.id;
       const elsewhere = !shown.has(a.id) && attacherOf(c, a.id) !== null;
       const thumb = h('img.reel-pic', { alt: '', loading: 'lazy' });
       setImage(thumb, a);
@@ -630,21 +618,27 @@ export function viewerScreen({ id, label, navigate }) {
           h('span', now ? live.label : 'queued')));
       }
     }
-    if (current && !live) reel.setAttribute('aria-activedescendant', `reel-${current.id}`);
+    if (current && (!live || !follow.following)) reel.setAttribute('aria-activedescendant', `reel-${current.id}`);
+    else reel.removeAttribute('aria-activedescendant');
     reel.querySelector('.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
   /** A reel click: show it, or, while Compare waits for one, use it as "before". */
   function pick(artifact) {
-    if (compare && !compare.before && artifact.id !== current?.id) setBefore(artifact);
-    else show(artifact);
+    if (comparison.pickBefore(artifact)) renderComparison();
+    else chooseImage(artifact);
+  }
+
+  function chooseImage(artifact) {
+    follow.choose(artifact);
+    render();
   }
 
   function step(delta) {
     const all = images(c);
     const i = all.findIndex((a) => a.id === current?.id);
     const next = all[i + delta];
-    if (next) show(next);
+    if (next) chooseImage(next);
   }
 
   /** Before leaving for the thread: show the branch the image on stage belongs to. */
@@ -666,9 +660,17 @@ export function viewerScreen({ id, label, navigate }) {
   async function retryCurrent() {
     const by = attacherOf(c, current.id);
     if (by?.role !== 'tool') return;
+    const from = routeHash;
+    const revision = follow.selectionRevision;
+    const stillViewing = () => el.isConnected && location.hash === from && follow.selectionRevision === revision;
+    let openedChat = false;
     try {
-      await retry(id, by.id);
-      navigate(chat);
+      // The first retry event may arrive after we have opened the chat ourselves.
+      await retry(c, by.id, () => openedChat ? location.hash === chat : stillViewing());
+      if (stillViewing()) {
+        openedChat = true;
+        navigate(chat);
+      }
     } catch (err) {
       toastRefusal(err, { onRunning: () => openChat() });
     }
@@ -695,21 +697,27 @@ export function viewerScreen({ id, label, navigate }) {
   }
 
   function render() {
-    if (!c) return;
+    if (!c || !el.isConnected) return;
     const info_ = c.info;
     title.textContent = info_?.title || 'Untitled';
     const all = images(c);
-    if (running(id)) watched = true;
+    const next = follow.update(all, running(id));
     phase = phaseOf(all);
-    const painting = phase.kind === 'painting' ? `${phase.left} painting` : null;
+    const painting = phase.kind === 'painting';
+    const livePreview = painting && (!next || follow.following);
+    const jobMeta = painting ? `${phase.left} painting` : null;
     meta.textContent = all.length
-      ? [imagesSummary(all, c.branches.length), painting].filter(Boolean).join(' · ')
-      : ['no images yet', painting, currentBranch(c)?.name ?? 'main'].filter(Boolean).join(' · ');
+      ? [imagesSummary(all, c.branches.length), jobMeta].filter(Boolean).join(' · ')
+      : ['no images yet', jobMeta, currentBranch(c)?.name ?? 'main'].filter(Boolean).join(' · ');
     bar.refresh();
     downloadBtn.disabled = !all.length;
     el.classList.toggle('no-images', !all.length);
-    if (!all.length) {
+    if (!next) {
       // Nothing to show yet: the stage is the agent's (design 1d, 1e).
+      if (comparison.state) {
+        comparison.clear();
+        fit();
+      }
       current = null;
       main.pic.removeAttribute('src');
       main.el.classList.remove('pannable', 'sliding');
@@ -717,32 +725,31 @@ export function viewerScreen({ id, label, navigate }) {
         setSide(false, { remember: false });
         sideEl.dataset.auto = '1';
       }
-      renderReel();
     } else {
       if (sideEl.dataset.auto && !sideOpen) {
         delete sideEl.dataset.auto;
         setSide(sideOpenAtStart(), { remember: false });
       }
-      const wanted = (label && byLabel(c, label)) || null;
-      const grew = seen !== null && all.length > seen && watched;
-      if (!current || !all.some((a) => a.id === current.id) || grew) show(grew ? all[all.length - 1] : wanted ?? all[all.length - 1]);
-      else {
-        renderBranch();
-        renderReel();
+      if (current?.id !== next.id || (showedJob && !livePreview)) show(next);
+      else renderBranch();
+
+      const hash = convHash(id, next.label);
+      // Let the router handle a browser navigation that has already changed the hash.
+      if (location.hash === routeHash && hash !== routeHash) {
+        history.replaceState(null, '', hash);
+        routeHash = hash;
       }
     }
-    seen = all.length;
-    renderAgent(all);
+    renderReel(all);
+    renderAgent(!next, livePreview);
   }
 
   // --- the agent on the stage (designs 1d–1h) -------------------------------------------
 
   let phase = { kind: 'idle' };
-  let watched = false; // a turn ran while this viewer was open: its reply is shown
-  let seen = null; // images there were at the last render
   let dismissed = null; // the reply whose bubble was closed
   let ticker = null;
-  let wasPainting = false;
+  let showedJob = false;
 
   /** What the agent is doing on the branch shown: thinking (nothing said yet), speaking
    * (its reply, or the call it makes), painting (an image job runs), or idle. */
@@ -770,29 +777,27 @@ export function viewerScreen({ id, label, navigate }) {
       return { kind: 'thinking', agent, asked, lead };
     }
     if (live) return { kind: 'speaking', agent, asked, lead, spoke, live: true };
-    if (watched && spoke && spoke.id !== dismissed) return { kind: 'speaking', agent, asked, lead, spoke, live: false };
+    if (follow.watchedTurn && spoke && spoke.id !== dismissed) return { kind: 'speaking', agent, asked, lead, spoke, live: false };
     return { kind: 'idle', agent, asked, lead };
   }
 
-  function renderAgent(all) {
+  function renderAgent(empty, livePreview) {
     clearInterval(ticker);
     ticker = null;
-    const empty = !all.length;
-    const painting = phase.kind === 'painting';
-    main.el.classList.toggle('loading', painting);
-    main.el.classList.toggle('agent-stage', empty && !painting);
-    zoomBar.hidden = empty || painting;
-    main.labelChip.parentElement.hidden = empty && !painting;
+    showedJob = livePreview;
+    main.el.classList.toggle('loading', livePreview);
+    main.el.classList.toggle('agent-stage', empty && !livePreview);
+    zoomBar.hidden = empty || livePreview;
+    main.labelChip.parentElement.hidden = empty && !livePreview;
     clear(agentLayer);
-    renderLoading();
-    if (painting) {
-      wasPainting = true;
+    loading.hidden = !livePreview;
+    clear(loading);
+    if (livePreview) {
+      renderPaintingPreview();
       renderSideForJob();
-      return;
     }
-    if (wasPainting && current) show(current, { quiet: true });
-    wasPainting = false;
-    if (empty) agentLayer.append(centred());
+    if (phase.kind === 'painting') renderJobProgress();
+    else if (empty) agentLayer.append(centred());
     else if (phase.kind !== 'idle') agentLayer.append(corner());
   }
 
@@ -890,15 +895,8 @@ export function viewerScreen({ id, label, navigate }) {
     return job?.backend ?? imageEngine()?.name ?? 'the image engine';
   }
 
-  /** Design 1h: the steps loading on the stage, the job's progress and Cancel. */
-  function renderLoading() {
-    const painting = phase.kind === 'painting';
-    loading.hidden = !painting;
-    clear(loading);
-    if (!painting) {
-      if (current) main.labelChip.classList.remove('live');
-      return;
-    }
+  /** Design 1h: reserve the stage for the image on its way while following. */
+  function renderPaintingPreview() {
     const { job, pct, label, n, agent } = phase;
     const p = job.progress ?? {};
     const requested = job.params?.requested ?? {};
@@ -917,6 +915,13 @@ export function viewerScreen({ id, label, navigate }) {
       portrait(agent, { size: 22 }), `Handed to ${job.backend} · see its reasoning`);
     main.labelChip.parentElement.querySelector('.handed')?.remove();
     main.labelChip.parentElement.append(handed);
+  }
+
+  /** Job progress and Cancel also stay available while looking at an earlier result. */
+  function renderJobProgress() {
+    const { job, pct, n } = phase;
+    const p = job.progress ?? {};
+    const requested = job.params?.requested ?? {};
     const total = p.total_steps ?? null;
     const queuedNext = n > 1 && (p.image ?? 1) < n ? `image ${(p.image ?? 1) + 1} queued` : phase.jobs.length > 1 ? `${phase.jobs.length - 1} more queued` : '';
     agentLayer.append(h('div.step-plate.blueprint', corners(),
@@ -928,7 +933,10 @@ export function viewerScreen({ id, label, navigate }) {
         h('div.step-bar', h('i', { style: { width: `${pct}%` } })),
         h('span.mono-meta', [job.backend, modelName(job.model), job.seed != null && `seed ${job.seed}`, requested.aspect_ratio].filter(Boolean).join(' · '))),
       h('div.step-plate-row',
-        h('button.btn-line', { type: 'button', onclick: () => cancelJob(c, job.id).catch((err) => toast(err.message)) },
+        h('button.btn-line', {
+          type: 'button', disabled: isJobCancelling(c, job.id),
+          onclick: () => cancelJob(c, job.id).catch((err) => toast(err.message)),
+        },
           h('span.stop-square.hollow'), 'Cancel job'),
         h('span.spacer'),
         h('span.mono-meta', queuedNext))));
@@ -949,7 +957,6 @@ export function viewerScreen({ id, label, navigate }) {
     const size = requested.width && requested.height ? `${requested.width}×${requested.height}` : requested.aspect_ratio;
     spec.textContent = [size, n > 1 && `×${n}`, job.progress?.total_steps && plural(job.progress.total_steps, 'step')].filter(Boolean).join(' · ');
     branchMeta.textContent = '';
-    renderReel();
   }
 
   // --- keys: + − 0 1 zoom, arrows pan (or switch images at fit), C compare, I details --
@@ -969,12 +976,12 @@ export function viewerScreen({ id, label, navigate }) {
     else if (e.key === '1') { e.preventDefault(); setZoom(1); }
     else if (e.key === 'c' || e.key === 'C') { e.preventDefault(); toggleCompare(); }
     else if (e.key === 'i' || e.key === 'I') { e.preventDefault(); setSide(!sideOpen); }
-    else if (e.key === 'Escape' && compare) { e.preventDefault(); toggleCompare(false); }
+    else if (e.key === 'Escape' && comparison.state) { e.preventDefault(); toggleCompare(); }
     else if (e.key in arrows) {
       e.preventDefault();
       const [dx, dy] = arrows[e.key];
       if (sliding && dx && !zoomed) {
-        compare.split = Math.max(2, Math.min(98, compare.split + dx * 2));
+        comparison.setSplit(comparison.state.split + dx * 2);
         paintCompare();
       } else if (zoomed) {
         view.panX -= dx * PAN_STEP;
@@ -1007,7 +1014,13 @@ export function viewerScreen({ id, label, navigate }) {
   return {
     el,
     bar,
+    showImage(label) {
+      routeHash = location.hash;
+      follow.open(label);
+      render();
+    },
     destroy() {
+      comparison.clear();
       clearInterval(ticker);
       document.removeEventListener('keydown', onKey);
       document.removeEventListener('keyup', onKeyUp);

@@ -23,14 +23,15 @@ to ten and a mask). A lease on either face counts as one on the engine's adapter
 import asyncio
 import time
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 from imaginer.backends.base import BackendHealth, ImageBackend, LLMBackend
 from imaginer.backends.common import WordsSource, find_preset, preset_loras
 from imaginer.backends.diffusers_inproc import DiffusersBackend, missing_dependencies
-from imaginer.backends.llamacpp import LlamaCppBackend
-from imaginer.backends.sdcpp import CardSwitcher, FailureReporter, SdCppBackend
+from imaginer.backends.llamacpp import ChatAdmission, LlamaCppBackend
+from imaginer.backends.sdcpp import CardSwitcher, FailureReporter, SdCppBackend, VramRecovery
 from imaginer.backends.sdcpp import edit_face as sdcpp_edit_face
 from imaginer.backends.sdcpp import edit_ref_limit as sdcpp_edit_ref_limit
 from imaginer.backends.sdcpp import size_multiple as sdcpp_size_multiple
@@ -151,6 +152,11 @@ class BackendRegistry:
         self._lora_words: WordsSource | None = None
         self._switcher: CardSwitcher | None = None
         self._reporter: FailureReporter | None = None
+        self._vram_recovery: VramRecovery | None = None
+        shared_chat = set(settings.orchestration.shared_gpu_recovery.values())
+        self.chat_admissions = {name: ChatAdmission() for name in shared_chat}
+        for entry in entries:
+            self._attach(entry)
 
     def set_lora_words(self, words: WordsSource | None) -> None:
         """Where image adapters get a LoRA's trigger words (the LoRA library), for every
@@ -173,6 +179,15 @@ class BackendRegistry:
         for entry in self._entries.values():
             self._attach(entry)
 
+    def set_vram_recovery(self, recovery: VramRecovery) -> None:
+        self._vram_recovery = recovery
+        for entry in self._entries.values():
+            self._attach(entry)
+
+    def chat_request(self, name: str) -> AbstractAsyncContextManager[None]:
+        admission = self.chat_admissions.get(name)
+        return admission.request() if admission is not None else nullcontext()
+
     def _attach(self, entry: _Entry) -> _Entry:
         for face in _faces(entry.backend):
             if hasattr(face, "lora_words"):
@@ -180,6 +195,10 @@ class BackendRegistry:
             if isinstance(face, SdCppBackend):
                 face.switcher = self._switcher
                 face.reporter = self._reporter
+                if entry.name in self._settings.orchestration.shared_gpu_recovery:
+                    face.vram_recovery = self._vram_recovery
+            if isinstance(face, LlamaCppBackend):
+                face.admission = self.chat_admissions.get(entry.name)
         return entry
 
     @classmethod
@@ -375,7 +394,8 @@ class BackendRegistry:
                 chosen = find_preset(_card_label(entry, card), _presets(entry, card), preset)
                 if _loras(entry, chosen, card):
                     needs.add(Capability.LORA)
-            await self._ensure_ready(entry, needs, card)
+            async with self.chat_request(entry.name):
+                await self._ensure_ready(entry, needs, card)
             if self._entries.get(entry.name) is entry:
                 return entry
 
@@ -517,12 +537,18 @@ class BackendRegistry:
         )
         if entry.backend is None:
             return info
-        recent = (
+        admission = self.chat_admissions.get(entry.name)
+        if admission is not None and admission.paused:
+            # Linked clients route to a loading engine and wait at its request gate.
+            health = BackendHealth(status=BackendStatus.DEGRADED, detail="waiting for GPU memory")
+        elif (
             entry.health is not None
             and entry.probed_at is not None
             and time.monotonic() - entry.probed_at < max_age_s
-        )
-        health = entry.health if recent and entry.health is not None else await self._probe(entry)
+        ):
+            health = entry.health
+        else:
+            health = await self._probe(entry)
         capabilities = set(entry.backend.capabilities())
         edit = _face(entry, "edit")
         if edit is not entry.backend:

@@ -15,12 +15,18 @@
 // (it must see images: a vision projector; it should call tools: a chat template that takes
 // them), and who it is (name, engine, system prompt).
 
+import { createAgentImport, installAgentFile } from './agent-import.js';
 import { api, setImageUrl } from './api.js';
+import { bindCardDrafts, createCardEditor } from './card-editor.js';
 import { connectionStrip, dialog, menu, modal, modelName, statusLine, toast } from './chrome.js';
-import { append, corners, h, icon, iconButton, clear } from './dom.js';
+import { append, corners, h, icon, iconButton, clear, keepFocus } from './dom.js';
 import { ago, plural } from './format.js';
-import { agentTarget, hubDialog, looksLikeRef } from './hub.js';
-import { lastPlace, loadAgents, loadBackends, imageEngine } from './store.js';
+import { agentTarget, hubDialog } from './hub.js';
+import { downloadAssignedTo, downloadFailure, downloadJobs, isActiveDownload, isDownloadProgress, watchDownloads } from './hub-downloads.js';
+import { importDownloadResult } from './import-dialog.js';
+import { fileName } from './model-files.js';
+import { convHash } from './origin.js';
+import { agentChatPending, createAgentChat, lastPlace, loadAgents, loadBackends, imageEngine, on } from './store.js';
 
 const VIEW_KEY = 'imaginer.agents';
 const FILTERS = [['all', 'All'], ['pinned', 'Pinned'], ['vision', 'Vision'], ['tools', 'Tools'], ['running', 'Running']];
@@ -31,7 +37,6 @@ const SAMPLING = [
 const POLL_MS = 2000;
 const bytes = (n) => (n == null || !n ? '' : n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB`
   : n >= 1e6 ? `${Math.round(n / 1e6)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
-const fileName = (path) => (path ? path.split(/[\\/]/).pop() : '');
 const enter = (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') e.target.blur(); };
 const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes('Files');
 
@@ -122,7 +127,8 @@ export function agentsScreen({ navigate }) {
     oninput: () => { query = search.value.trim().toLowerCase(); render(); },
     onkeydown: (e) => { if (e.key === 'Escape') { search.value = ''; query = ''; render(); search.blur(); } },
   });
-  const add = h('button.btn.btn-primary.blueprint.engine-go', { type: 'button', onclick: () => addAgent(lib, navigate) },
+  const openImport = () => addAgent(lib, navigate, refresh);
+  const add = h('button.btn.btn-primary.blueprint.engine-go', { type: 'button', onclick: openImport },
     corners(), icon('plus', 14), h('span.only-wide', 'Add an agent'));
   const header = h('header.topbar.sub',
     iconButton('back', 'Back', () => navigate(lastPlace())),
@@ -170,7 +176,7 @@ export function agentsScreen({ navigate }) {
       body.append(h('div.notice.lib-empty',
         h('span.eyebrow.accent', 'No agents yet'),
         h('span', 'An agent is a chat model plus a persona: a name, a system prompt and a portrait. Add one from a GGUF on this machine or from Hugging Face.'),
-        h('div.lib-empty-actions', h('button.btn-line', { type: 'button', onclick: () => addAgent(lib, navigate) }, icon('plus', 15), 'Add an agent'))));
+        h('div.lib-empty-actions', h('button.btn-line', { type: 'button', onclick: openImport }, icon('plus', 15), 'Add an agent'))));
       return;
     }
     const seg = (key, word) => {
@@ -263,12 +269,10 @@ async function downloadInto(agentId, ref, keys = ['model', 'mmproj']) {
   for (const key of keys) {
     const v = found[key];
     if (!v) continue;
-    if (v.local) {
-      await api.updateAgent(agentId, { files: { [key]: v.local.path } });
-      continue;
-    }
-    await api.hubDownload({ repo: found.repo, revision: found.sha ?? undefined, variant: v.id, agent: agentId, key });
-    started += 1;
+    const queued = await installAgentFile(agentId, {
+      key, repo: found.repo, revision: found.sha ?? undefined, variant: v.id, localPath: v.local?.path,
+    });
+    if (queued) started += 1;
   }
   if (!found.model && keys.includes('model')) throw new Error(`${found.repo} has no GGUF model`);
   return started;
@@ -276,50 +280,58 @@ async function downloadInto(agentId, ref, keys = ['model', 'mmproj']) {
 
 /** Make an agent in three steps, like importing a model: where its model is, whether it can
  * be an agent (it must see images; it should call tools), and who it is. */
-function addAgent(lib, navigate) {
+function addAgent(lib, navigate, refresh) {
   const engines = lib?.engines ?? [];
-  const def = engines.find((e) => e.default) ?? engines[0];
-  const elsewhere = engines.filter((e) => !e.launchable);
-  const st = {
-    step: 1,
-    text: '', // the path field
-    source: null, // {kind: 'path'|'ref'|'engine', text, name}
-    note: null, // {text, warn, title} under the drop zone
-    found: [], // paths a dropped file's name matched
-    busy: false,
-    detected: null, // what /v1/agents/detect said
-    model: null, // the model option picked (its id)
-    projector: null, // the projector option picked (its id)
-    template: '', // a chat template file replacing the model's own
-    all: new Set(), // choice lists shown in full
-    name: '',
-    named: false,
-    engine: def?.name ?? '',
-    prompt: '',
-  };
-  const d = () => st.detected;
-  const option = (list, id) => list?.find((o) => o.id === id) ?? null;
-  const pickedModel = () => option(d()?.models, st.model);
-  const pickedProjector = () => option(d()?.projectors, st.projector);
-  const canMake = () => !!d()?.fit.allowed && (d().kind === 'engine' || (!!pickedModel() && !!pickedProjector()));
-  const isRef = (value) => looksLikeRef(value)
-    || (/^[\w.-]+\/[\w.-]+$/.test(value) && !/^[A-Za-z]:/.test(value) && !value.startsWith('/'));
-
+  const elsewhere = engines.filter((engine) => !engine.launchable);
   let box;
-  modal((close) => {
+  const workflow = createAgentImport(engines, {
+    onChange: () => {
+      if (state.phase === 'done') openAgent();
+      else render();
+    },
+    onError: (error) => toast(error.message, { error: true }),
+    onSaved: refresh,
+  });
+  const { state, pickedModel, pickedProjector, canMake } = workflow;
+  const d = () => state.detection;
+  const busy = () => state.phase !== 'editing';
+
+  const layer = modal(() => {
     box = h('div.dialog.blueprint.mi.ag-wizard', { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Add an agent' });
-    box.close = close;
     render();
     return box;
-  });
+  }, { onDismiss: workflow.dispose });
+
+  function close() {
+    workflow.dispose();
+    layer.close();
+  }
+
+  function openAgent() {
+    const { agent, queuedCount } = state;
+    close();
+    navigate(`#/agents/${agent.id}`);
+    if (state.phase === 'done') {
+      toast(queuedCount ? `Made ${agent.name} · downloading ${plural(queuedCount, 'file')}` : `Made ${agent.name}`);
+    }
+  }
 
   function render() {
-    if (!box) return;
     keepFocus(box, () => {
       clear(box).append(...corners());
-      const body = st.step === 1 ? sourceStep() : st.step === 2 ? checkStep() : personaStep();
+      if (state.agent) {
+        append(box, importDownloadResult({
+          name: state.agent.name,
+          queuing: state.phase === 'queuing',
+          failures: state.failedDownloads,
+          openLabel: 'Open agent', onOpen: openAgent, onRetry: workflow.retry,
+        }));
+        return;
+      }
+      const body = state.step === 1 ? sourceStep() : state.step === 2 ? checkStep() : personaStep();
       append(box, [steps(), h('div.mi-main', body), foot()]);
     });
+    if (state.phase === 'retry') box.querySelector('.mi-go').focus();
   }
 
   // --- the step bar ------------------------------------------------------------------------
@@ -334,17 +346,18 @@ function addAgent(lib, navigate) {
 
   function steps() {
     const cells = [
-      { word: 'Source', ask: 'Where is the model?', done: st.source?.name ?? '', mono: st.source?.kind !== 'engine' },
+      { word: 'Source', ask: 'Where is the model?', done: state.source?.name ?? '', mono: state.source?.kind !== 'engine' },
       { word: 'Check', ask: 'Can it see and call tools?', done: fitWords() },
       { word: 'Persona', ask: 'Who is it?' },
     ];
     return h('div.mi-steps', cells.map((c, i) => {
       const n = i + 1;
-      const now = st.step === n;
-      const past = st.step > n;
+      const now = state.step === n;
+      const past = state.step > n;
       return h(past ? 'button.mi-step.done' : 'div.mi-step', {
         class: now ? 'now' : '', type: past ? 'button' : null, 'aria-current': now ? 'step' : null,
-        title: past ? `Back to ${c.word.toLowerCase()}` : null, onclick: past ? () => { st.step = n; render(); } : null,
+        title: past ? `Back to ${c.word.toLowerCase()}` : null,
+        disabled: past && busy(), onclick: past ? () => workflow.back(n) : null,
       },
       h('span.mi-step-n', `0${n}${past ? ' ✓' : ''} ${c.word.toUpperCase()}`),
       h(past && c.mono ? 'span.mi-step-v.mono' : 'span.mi-step-v', past ? c.done : c.ask));
@@ -352,29 +365,29 @@ function addAgent(lib, navigate) {
   }
 
   function foot() {
-    const cancel = h('button.btn.btn-ghost.mi-btn', { type: 'button', onclick: () => box.close() }, 'Cancel');
-    const back = (n) => h('button.btn.btn-ghost.mi-btn', { type: 'button', onclick: () => { st.step = n; render(); } }, 'Back');
+    const cancel = h('button.btn.btn-ghost.mi-btn', { type: 'button', onclick: close }, 'Cancel');
+    const back = (n) => h('button.btn.btn-ghost.mi-btn', { type: 'button', disabled: busy(), onclick: () => workflow.back(n) }, 'Back');
     const primary = (label, onclick, disabled = false) => h('button.btn.btn-primary.blueprint.mi-btn.mi-go', {
-      type: 'button', disabled: disabled || st.busy, onclick,
+      type: 'button', disabled: disabled || busy(), onclick,
     }, corners(), label);
-    if (st.step === 1) {
+    if (state.step === 1) {
       const other = elsewhere.find((e) => e.default) ?? elsewhere[0];
       return h('div.mi-foot',
-        other && h('span.mi-foot-text', 'Or ', h('button.link-btn', { type: 'button', onclick: () => fromEngine(other.name) },
+        other && h('span.mi-foot-text', 'Or ', h('button.link-btn', { type: 'button', disabled: busy(), onclick: () => workflow.useEngine(other.name) },
           `use what ${other.name} runs`), ', an engine started elsewhere.'),
         h('span.spacer'), cancel,
-        primary(st.busy ? 'Checking…' : 'Next: check it', () => next(), !st.text.trim()));
+        primary(busy() ? 'Checking…' : 'Next: check it', workflow.detect, !state.sourceText.trim()));
     }
-    if (st.step === 2) {
+    if (state.step === 2) {
       return h('div.mi-foot', back(1),
         h('span.mi-foot-text.mi-status', { class: canMake() ? 'ok' : '' }, checkStatus()),
         cancel,
-        primary(st.busy ? 'Checking…' : 'Next: persona', () => { st.step = 3; render(); }, !canMake()));
+        primary(busy() ? 'Checking…' : 'Next: persona', workflow.nextToPersona, !canMake()));
     }
     const s = summary();
     return h('div.mi-foot', back(2),
       h('span.mi-foot-text.mi-status', { class: s.ready ? 'ok' : '' }, s.text),
-      primary(st.busy ? 'Making it…' : s.button, () => create(), !canMake()));
+      primary(state.phase === 'saving' ? 'Saving the agent…' : s.button, workflow.save, !canMake()));
   }
 
   function checkStatus() {
@@ -389,12 +402,12 @@ function addAgent(lib, navigate) {
 
   function sourceStep() {
     const picker = h('input', {
-      type: 'file', accept: '.gguf', hidden: true,
+      type: 'file', accept: '.gguf', hidden: true, disabled: busy(),
       onchange: () => { if (picker.files[0]) dropped(picker.files[0]); },
     });
     const zone = h('div.mi-drop', {
       tabindex: '0', role: 'button', 'aria-label': 'Drop a GGUF model here, or choose one',
-      class: st.busy ? 'busy' : '',
+      class: busy() ? 'busy' : '', 'aria-disabled': String(busy()),
       ondragenter: (e) => { if (hasFiles(e)) { e.preventDefault(); zone.classList.add('over'); } },
       ondragover: (e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } },
       ondragleave: (e) => { if (!zone.contains(e.relatedTarget)) zone.classList.remove('over'); },
@@ -411,131 +424,43 @@ function addAgent(lib, navigate) {
     h('span.mi-drop-title', 'Drop a chat model’s .gguf'),
     h('span.mi-drop-sub', 'Its vision projector (mmproj) is looked for beside it.'));
     const path = h('input.seed-input.path-input', {
-      type: 'text', value: st.text, spellcheck: false, placeholder: 'or paste a path — D:\\models\\…\\model-Q4_K_M.gguf', 'aria-label': 'A model file on this machine',
-      dataset: { key: 'ag-path' },
-      oninput: () => { st.text = path.value; st.found = []; syncNext(); },
-      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); next(); } },
+      type: 'text', value: state.sourceText, spellcheck: false, placeholder: 'or paste a path — D:\\models\\…\\model-Q4_K_M.gguf', 'aria-label': 'A model file on this machine',
+      dataset: { key: 'ag-path' }, readOnly: busy(),
+      oninput: () => { workflow.setSourceText(path.value); syncNext(); },
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); workflow.detect(); } },
     });
-    const found = st.found.length > 1 && h('div.mi-found', { role: 'radiogroup', 'aria-label': 'Which file' },
-      st.found.map((p) => h('button.mi-found-row', {
-        type: 'button', role: 'radio', 'aria-checked': String(st.text === p), class: st.text === p ? 'on' : '',
-        onclick: () => { st.text = p; render(); },
+    const found = state.pathMatches.length > 1 && h('div.mi-found', { role: 'radiogroup', 'aria-label': 'Which file' },
+      state.pathMatches.map((p) => h('button.mi-found-row', {
+        type: 'button', role: 'radio', 'aria-checked': String(state.sourceText === p), class: state.sourceText === p ? 'on' : '',
+        disabled: busy(), onclick: () => workflow.pickPath(p),
       }, h('span.mi-radio'), h('span.mono-meta.wrap', p))));
     return h('div.mi-source',
       h('div.mi-source-here',
         h('span.mi-kicker', 'On this machine'),
         zone,
-        st.note && h('span.mi-note', { class: st.note.warn ? 'warn' : '', title: st.note.title ?? null }, st.note.text),
+        state.sourceNote && h('span.mi-note', { class: state.sourceNote.warn ? 'warn' : '', title: state.sourceNote.title ?? null }, state.sourceNote.text),
         found,
         h('div.mi-path', h('label.seed-field', icon('folder', 13), path),
-          h('button.btn.btn-secondary.mi-btn', { type: 'button', onclick: () => picker.click() }, 'Browse…'), picker)),
+          h('button.btn.btn-secondary.mi-btn', { type: 'button', disabled: busy(), onclick: () => picker.click() }, 'Browse…'), picker)),
       h('div.mi-source-hub',
         h('span.mi-kicker', 'Not downloaded yet'),
         h('span.mi-copy', 'Find one on Hugging Face. Only models that see images are listed, and those that call tools come first.'),
-        h('button.btn.btn-secondary.mi-btn.mi-hub-btn', { type: 'button', onclick: searchHub }, icon('search', 14), 'Search Hugging Face'),
+        h('button.btn.btn-secondary.mi-btn.mi-hub-btn', { type: 'button', disabled: busy(), onclick: searchHub }, icon('search', 14), 'Search Hugging Face'),
         h('span.spacer'),
         h('span.mi-small', 'Its model and projector download into the new agent.')));
   }
 
   function syncNext() {
     const go = box.querySelector('.mi-go');
-    if (go) go.disabled = !st.text.trim() || st.busy;
+    if (go) go.disabled = !state.sourceText.trim() || busy();
   }
 
   async function dropped(file) {
-    if (!/\.gguf$/i.test(file.name)) {
-      st.note = { warn: true, text: `${file.name} isn't a GGUF: llama-server loads .gguf models.` };
-      render();
-      return;
-    }
-    st.busy = true;
-    st.found = [];
-    st.note = { text: `Looking for ${file.name} on this machine…` };
-    render();
-    let res = null;
-    try {
-      res = await api.locateAgentModel({ name: file.name, size_bytes: file.size });
-    } catch (err) {
-      st.note = { warn: true, text: err.message };
-    }
-    st.busy = false;
-    if (res?.paths.length === 1) {
-      st.text = res.paths[0];
-      st.note = null;
-      next();
-      return;
-    }
-    if (res) {
-      st.found = res.paths;
-      if (res.paths.length) st.text = res.paths[0];
-      st.note = res.paths.length
-        ? { text: `${res.paths.length} files here are called ${file.name}. Pick one, then Next.` }
-        : { warn: true, text: `${file.name} isn't in the model folders here. Paste its full path below.`, title: `Looked in:\n${res.searched.join('\n')}` };
-    }
-    render();
-    if (!res?.paths.length) box.querySelector('[data-key="ag-path"]')?.focus();
+    if (await workflow.locate(file)) box.querySelector('[data-key="ag-path"]')?.focus();
   }
 
   function searchHub() {
-    hubDialog(agentTarget(), {
-      onPick: (p) => {
-        st.text = p.ref;
-        next();
-      },
-    });
-  }
-
-  /** Check what the source field names, and go on to the check. */
-  async function next() {
-    const value = st.text.trim();
-    if (!value || st.busy) return;
-    const ref = isRef(value);
-    st.source = { kind: ref ? 'ref' : 'path', text: value, name: ref ? value.replace(/^hf:\/\//, '') : fileName(value) };
-    st.template = '';
-    await check(ref ? { ref: value } : { path: value }, { fresh: true });
-  }
-
-  async function fromEngine(engine) {
-    st.source = { kind: 'engine', text: engine, name: `What ${engine} runs` };
-    st.template = '';
-    st.engine = engine;
-    await check({ engine }, { fresh: true });
-  }
-
-  /** Ask the server; fresh: a new source (its picks and name start over). */
-  async function check(body, { fresh = false } = {}) {
-    st.busy = true;
-    render();
-    try {
-      const found = await api.detectAgent(body);
-      // A file here checked again keeps the models its folder offered (a dropped projector's).
-      const was = st.detected;
-      if (!fresh && was?.kind === 'path' && found.kind === 'path' && was.models.length > found.models.length) found.models = was.models;
-      const keep = (list, id) => (!fresh && list.some((o) => o.id === id) ? id : list[0]?.id ?? null);
-      st.model = keep(found.models, st.model);
-      st.projector = keep(found.projectors, st.projector);
-      st.detected = found;
-      // A dropped projector: the source is named after the model picked beside it.
-      if (fresh && found.kind === 'path' && found.models[0]) st.source.name = found.models[0].name;
-      if (fresh) st.all.clear();
-      if (!st.named) st.name = found.name;
-      st.step = 2;
-    } catch (err) {
-      toast(err.message, { error: true });
-    }
-    st.busy = false;
-    render();
-  }
-
-  /** Check again with the picks so far (a file here: its model, projector and template). */
-  function recheck(changes = {}) {
-    Object.assign(st, changes);
-    const cur = d();
-    if (cur.kind === 'path') {
-      check({ path: pickedModel()?.id ?? st.source.text, mmproj: pickedProjector()?.id ?? null, chat_template: st.template || null });
-    } else if (cur.kind === 'ref') {
-      check({ ref: st.source.text, chat_template: st.template || null });
-    } else render();
+    hubDialog(agentTarget(), { onPick: workflow.pickHub });
   }
 
   // --- 02 check ------------------------------------------------------------------------------
@@ -547,22 +472,16 @@ function addAgent(lib, navigate) {
     const model = pickedModel();
     const facts = [f.params, f.architecture, f.context_length && `${Math.round(f.context_length / 1024)}k context`,
       cur.repo && cur.kind === 'path' ? `from ${cur.repo}` : null].filter(Boolean).join(' · ');
-    const title = cur.kind === 'ref' ? cur.repo : cur.kind === 'engine' ? (cur.models[0]?.name ?? st.source.name) : (model?.name ?? st.source.name);
+    const title = cur.kind === 'ref' ? cur.repo : cur.kind === 'engine' ? (cur.models[0]?.name ?? state.source.name) : (model?.name ?? state.source.name);
     const other = f.problems.filter((p) => !/vision projector|see images/.test(p));
     return h('div.ag-check',
       h('div.ag-model', h('b', title), facts && h('span.mono-meta', facts)),
       h('div.ag-reqs', visionRow(f), toolsRow(f)),
       other.map((p) => h('span.mi-note.warn', p)),
       f.notes.map((n) => h('span.mi-note', n)),
-      cur.kind !== 'engine' && cur.models.length > 1 && choices('model', 'Model file', cur.models, st.model, (id) => {
-        if (cur.kind === 'path') recheck({ model: id });
-        else { st.model = id; render(); }
-      }),
-      cur.kind !== 'engine' && (cur.projectors.length > 0 || cur.kind === 'path') && choices('projector', 'Vision projector', cur.projectors, st.projector,
-        (id) => {
-          if (cur.kind === 'path') recheck({ projector: id });
-          else { st.projector = id; render(); }
-        },
+      cur.kind !== 'engine' && cur.models.length > 1 && choices('model', 'Model file', cur.models, state.modelId, workflow.selectModel),
+      cur.kind !== 'engine' && (cur.projectors.length > 0 || cur.kind === 'path') && choices('projector', 'Vision projector', cur.projectors, state.projectorId,
+        workflow.selectProjector,
         cur.kind === 'path' ? () => typeProjector() : null));
   }
 
@@ -579,8 +498,8 @@ function addAgent(lib, navigate) {
     const p = pickedProjector();
     let text;
     if (cur.kind === 'engine') {
-      text = f.vision ? `${st.source.text} reports vision: it was started with a projector.`
-        : f.vision === false ? f.problems.find((x) => /see images/.test(x)) : `${st.source.text} isn't answering, so whether it sees images is unknown.`;
+      text = f.vision ? `${state.source.text} reports vision: it was started with a projector.`
+        : f.vision === false ? f.problems.find((x) => /see images/.test(x)) : `${state.source.text} isn't answering, so whether it sees images is unknown.`;
     } else if (p) {
       text = `With ${p.name}: it reads the images it makes and the ones you give it.`;
     } else {
@@ -594,22 +513,23 @@ function addAgent(lib, navigate) {
   function toolsRow(f) {
     const cur = d();
     const fix = cur.kind !== 'engine' && h('div.ag-req-actions',
-      h('button.mc-link', { type: 'button', onclick: () => typeTemplate() }, st.template ? 'Change the chat template file' : 'Use a chat template file that takes tools…'),
-      st.template && h('button.mc-link', { type: 'button', onclick: () => recheck({ template: '' }) }, 'Use the model’s own'));
-    const own = st.template ? `${fileName(st.template)} takes` : 'Its chat template takes';
+      h('button.mc-link', { type: 'button', disabled: busy(), onclick: typeTemplate }, state.template ? 'Change the chat template file' : 'Use a chat template file that takes tools…'),
+      state.template && h('button.mc-link', { type: 'button', disabled: busy(), onclick: () => workflow.setTemplate('') }, 'Use the model’s own'));
+    const own = state.template ? `${fileName(state.template)} takes` : 'Its chat template takes';
     const text = f.tools ? `${own} tools: it can make and edit images itself (generate_image, edit_image).`
-      : f.tools === false ? `${st.template ? `${fileName(st.template)} takes` : 'Its chat template takes'} no tools: it can talk about images but can't make them. A model that calls tools, or a chat template that takes them, can.`
+      : f.tools === false ? `${state.template ? `${fileName(state.template)} takes` : 'Its chat template takes'} no tools: it can talk about images but can't make them. A model that calls tools, or a chat template that takes them, can.`
         : cur.kind === 'engine' ? 'Unknown until the engine answers.' : 'There is no chat template to read here; llama-server says once it runs.';
-    return requirement({ state: f.tools ? 'ok' : f.tools === false ? 'bad' : 'unknown', title: 'Calls tools', flag: 'chat template', text, action: (f.tools !== true || st.template) && fix });
+    return requirement({ state: f.tools ? 'ok' : f.tools === false ? 'bad' : 'unknown', title: 'Calls tools', flag: 'chat template', text, action: (f.tools !== true || state.template) && fix });
   }
 
   function choices(key, word, list, current, pick, other = null) {
-    const all = st.all.has(key);
+    const all = state.expandedChoices.has(key);
     const shown = all ? list : list.slice(0, 6);
     const rows = shown.map((o, i) => {
       const on = o.id === current;
       const where = o.local ? (d().kind === 'ref' ? 'On disk · used as is' : o.local) : 'Downloads into the agent';
-      return h('button.mi-choice', { type: 'button', role: 'radio', 'aria-checked': String(on), class: on ? 'on' : '', onclick: () => !on && pick(o.id) },
+      return h('button.mi-choice', { type: 'button', role: 'radio', 'aria-checked': String(on), class: on ? 'on' : '',
+        disabled: busy(), onclick: () => !on && pick(o.id) },
         h('span.mi-radio'),
         h('span.mi-choice-text', h('b', { title: o.id }, o.name, o.shards > 1 ? ` · ${o.shards} shards` : ''), h('span', where)),
         h('span.mi-choice-size', bytes(o.size_bytes)),
@@ -618,9 +538,9 @@ function addAgent(lib, navigate) {
     return h('div.mi-choices',
       h('div.mi-choices-head', h('b', word), h('span.mono-meta', key === 'projector' ? '--mmproj' : '-m')),
       h('div.mi-choice-list', { role: 'radiogroup', 'aria-label': word }, rows,
-        list.length > 6 && h('button.mi-choice.quiet', { type: 'button', onclick: () => { if (all) st.all.delete(key); else st.all.add(key); render(); } },
+        list.length > 6 && h('button.mi-choice.quiet', { type: 'button', disabled: busy(), onclick: () => workflow.toggleChoices(key) },
           h('span'), h('span.mi-choice-text', h('b', all ? 'Show fewer' : `Show all ${list.length}`)), h('span'), h('span')),
-        other && h('button.mi-choice.quiet', { type: 'button', onclick: other },
+        other && h('button.mi-choice.quiet', { type: 'button', disabled: busy(), onclick: other },
           h('span.mi-radio.square'), h('span.mi-choice-text', h('b', 'Another file on this machine…'), h('span', 'A path')), h('span'), h('span'))));
   }
 
@@ -630,18 +550,17 @@ function addAgent(lib, navigate) {
       input: { value: pickedProjector()?.id ?? '', placeholder: 'D:\\models\\…\\mmproj-F16.gguf' }, confirm: 'Use it',
     }))?.trim();
     if (!value) return;
-    st.projector = value;
-    check({ path: pickedModel()?.id ?? st.source.text, mmproj: value, chat_template: st.template || null });
+    workflow.selectProjector(value);
   }
 
   async function typeTemplate() {
     const value = (await dialog({
       title: 'Chat template file',
       body: 'A Jinja template (.jinja) for --chat-template-file. It replaces the one in the model; one that takes tools lets it call them.',
-      input: { value: st.template, placeholder: 'D:\\templates\\…\\tool-use.jinja' }, confirm: 'Use it',
+      input: { value: state.template, placeholder: 'D:\\templates\\…\\tool-use.jinja' }, confirm: 'Use it',
     }))?.trim();
-    if (value == null || value === st.template) return;
-    recheck({ template: value });
+    if (value == null || value === state.template) return;
+    workflow.setTemplate(value);
   }
 
   // --- 03 persona ----------------------------------------------------------------------------
@@ -649,22 +568,22 @@ function addAgent(lib, navigate) {
   function personaStep() {
     const cur = d();
     const name = h('input.seed-input.text', {
-      value: st.name, placeholder: cur?.name ?? 'Its name', 'aria-label': 'Name', spellcheck: false, dataset: { key: 'ag-name' },
-      oninput: () => { st.name = name.value; st.named = true; },
-      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); create(); } },
+      value: state.name, placeholder: cur?.name ?? 'Its name', 'aria-label': 'Name', spellcheck: false, dataset: { key: 'ag-name' },
+      readOnly: busy(), oninput: () => workflow.setName(name.value),
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); workflow.save(); } },
     });
     const engine = h('select.seed-input', {
-      'aria-label': 'Runs on', dataset: { key: 'ag-engine' }, disabled: cur?.kind === 'engine',
-      onchange: () => { st.engine = engine.value; render(); },
-    }, engines.map((e) => h('option', { value: e.name, selected: e.name === st.engine },
+      'aria-label': 'Runs on', dataset: { key: 'ag-engine' }, disabled: cur?.kind === 'engine' || busy(),
+      onchange: () => workflow.setEngine(engine.value),
+    }, engines.map((e) => h('option', { value: e.name, selected: e.name === state.engine },
       `${e.name}${e.link ? ` · on ${e.link}` : ''}${e.launchable ? '' : ' · started elsewhere'}`)));
     const prompt = h('textarea.seed-input.text.lib-notes.agent-prompt', {
       rows: 4, placeholder: 'Leave it empty for the built-in one: an image director that plans, makes and edits images.',
       'aria-label': 'System prompt', dataset: { key: 'ag-prompt' },
-      oninput: () => { st.prompt = prompt.value; },
+      readOnly: busy(), oninput: () => workflow.setPrompt(prompt.value),
     });
-    prompt.value = st.prompt;
-    const e = engines.find((x) => x.name === st.engine);
+    prompt.value = state.prompt;
+    const e = engines.find((x) => x.name === state.engine);
     const runs = !e ? 'Configure a chat engine first, on the Engines screen.'
       : cur?.kind === 'engine' ? `It answers as whatever ${e.name} runs.`
         : e.launchable ? `${e.name} restarts with its model when you use it.`
@@ -689,70 +608,30 @@ function addAgent(lib, navigate) {
       : { ready: true, text: 'Ready to run · nothing to download', button: 'Make the agent' };
   }
 
-  async function create() {
-    if (st.busy || !canMake()) return;
-    const cur = d();
-    const model = pickedModel();
-    const projector = pickedProjector();
-    const body = { name: st.name.trim() || null, engine: st.engine || null, system_prompt: st.prompt.trim() || null };
-    if (st.template) body.chat_template = st.template;
-    if (cur.kind === 'path') Object.assign(body, { path: model.id, mmproj: projector.id });
-    else if (cur.kind === 'ref') body.ref = model.quant ? `${cur.repo}:${model.quant}` : `hf://${cur.repo}/${model.id}`;
-    st.busy = true;
-    render();
-    let made;
-    try {
-      made = await api.createAgent(body);
-    } catch (err) {
-      toast(err.message, { error: true });
-      st.busy = false;
-      render();
-      return;
-    }
-    let started = 0;
-    const failed = [];
-    if (cur.kind === 'ref') {
-      for (const [key, o] of [['model', model], ['mmproj', projector]]) {
-        try {
-          if (o.local) await api.updateAgent(made.id, { files: { [key]: o.local } });
-          else {
-            await api.hubDownload({ repo: cur.repo, revision: cur.sha ?? undefined, variant: o.id, agent: made.id, key });
-            started += 1;
-          }
-        } catch (err) {
-          failed.push(`${o.name}: ${err.message}`);
-        }
-      }
-    }
-    box.close();
-    await loadAgents();
-    navigate(`#/agents/${made.id}`);
-    if (failed.length) toast(`Made ${made.name}, but: ${failed.join('; ')}`, { error: true });
-    else toast(started ? `Made ${made.name} · downloading ${plural(started, 'file')}` : `Made ${made.name}`);
-  }
-}
-
-/** Rebuild root with build(), keeping focus (and the caret) on the field with the same data-key. */
-function keepFocus(root, build) {
-  const active = document.activeElement;
-  const key = root.contains(active) ? active?.dataset?.key : null;
-  const caret = key && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;
-  build();
-  if (!key) return;
-  const el = root.querySelector(`[data-key="${CSS.escape(key)}"]`);
-  if (!el) return;
-  el.focus({ preventScroll: true });
-  if (caret) try { el.setSelectionRange(...caret); } catch { /* not a text field */ }
 }
 
 // --- one agent (1b) --------------------------------------------------------------------------
 
 export function agentScreen({ id, navigate }) {
+  const destination = `agent:${id}.`;
+  const editor = createCardEditor();
   let d = null;
   let error = null;
   let gone = false;
   let poll = null;
-  let downloads = [];
+  let downloads = downloadJobs().filter((job) => downloadAssignedTo(job, destination));
+  let loadVersion = 0;
+  const { bindDraft, redraw } = bindCardDrafts(editor, {
+    isActive: () => !gone,
+    write: (body, card) => {
+      if (Object.hasOwn(body, 'system_prompt')) {
+        const current = card.system_prompt_custom ? card.system_prompt : card.default_system_prompt;
+        if (body.system_prompt === current?.trim()) return card;
+      }
+      return api.updateAgent(id, body);
+    },
+    finishSave,
+  });
   const opened = new Set(['prompt']); // folded parts that are open
 
   const status = statusLine();
@@ -767,31 +646,36 @@ export function agentScreen({ id, navigate }) {
   const el = h('div.screen.lora.model.agent', header, strip.el, main);
 
   async function load() {
+    const version = ++loadVersion;
     try {
-      d = await api.agent(id);
+      await editor.run(() => api.agent(id));
+      if (gone || version !== loadVersion) return;
+      d = editor.card;
       error = null;
     } catch (err) {
+      if (gone || version !== loadVersion) return;
       error = err.message;
     }
-    await followDownloads();
-    if (!gone) render();
+    render();
     schedule();
   }
 
-  /** While it paints, works or downloads, the page follows along. */
+  /** Follow portrait and conversation work. Hub downloads have their own event feed. */
   function schedule() {
     clearTimeout(poll);
     if (gone || !d) return;
-    if (d.portrait.painting || d.working || downloads.some(active)) {
+    if (d.portrait.painting || d.working) {
       poll = setTimeout(async () => {
         const was = d;
+        const version = ++loadVersion;
         try {
-          d = await api.agent(id);
+          await editor.run(() => api.agent(id));
+          if (gone || version !== loadVersion) return;
+          d = editor.card;
         } catch {
           // Gone meanwhile: keep the last view.
         }
-        await followDownloads();
-        if (gone) return;
+        if (gone || version !== loadVersion) return;
         if (JSON.stringify(was) !== JSON.stringify(d)) {
           render();
           if (was.portrait.key !== d.portrait.key) loadAgents();
@@ -801,61 +685,75 @@ export function agentScreen({ id, navigate }) {
     }
   }
 
-  const active = (j) => ['queued', 'running'].includes(j.state);
-
-  async function followDownloads() {
-    try {
-      const mine = (await api.hubDownloads()).filter((j) => j.assign.some((a) => a.startsWith(`agent:${id}.`)));
-      const finished = downloads.some((j) => active(j) && !mine.some((m) => m.id === j.id && active(m)));
-      downloads = mine;
-      if (finished) d = await api.agent(id);
-    } catch {
-      downloads = []; // Hugging Face is off here.
+  function updateDownloads(changes) {
+    const mine = changes.filter(({ job, previous }) => downloadAssignedTo(job ?? previous, destination));
+    if (!mine.length) return;
+    downloads = downloadJobs().filter((job) => downloadAssignedTo(job, destination));
+    if (mine.some(({ job, previous }) => job?.state === 'succeeded' || (!job && isActiveDownload(previous)))) {
+      void load();
+      void loadAgents();
+    } else if (d) {
+      if (!mine.every(isDownloadProgress)) {
+        render();
+        return;
+      }
+      for (const meter of main.querySelectorAll('[data-download]')) {
+        const job = jobFor(meter.dataset.download);
+        if (job) meter.textContent = downloadProgress(job);
+      }
     }
   }
 
-  const jobFor = (key) => downloads.find((j) => active(j) && j.assign.includes(`agent:${id}.${key}`));
+  const jobFor = (key) => downloads.find((job) => isActiveDownload(job) && job.assign.includes(destination + key));
+  const downloadProgress = (job) => `↓ ${Math.floor((100 * job.done_bytes) / (job.total_bytes || 1))}%`;
 
-  async function save(call, word = null) {
+  async function finishSave(request, { word = null, retry = null } = {}) {
     try {
-      d = await call();
-      if (word) toast(word);
+      const saved = await request;
+      if (!gone && word && d !== saved) toast(word);
       loadAgents();
       loadBackends();
     } catch (err) {
-      toast(err.message, { error: true });
+      if (!gone) {
+        const action = retry?.available() ? { label: 'Retry', onclick: retry.run } : null;
+        toast(err.message, { error: true, action });
+      }
     }
-    if (!gone) render();
-    schedule();
+    if (!gone) {
+      d = editor.card;
+      render();
+      schedule();
+    }
   }
-  const patch = (body, word = null) => save(() => api.updateAgent(id, body), word);
+  const save = (call, word = null) => finishSave(editor.run(call), { word });
+  const patch = (body, word = null) => save((card) => api.updateAgent(id, typeof body === 'function' ? body(card) : body), word);
+  const bindName = (input) => bindDraft(input, d.name, (value) => value.trim() ? { name: value } : null, { field: 'name' });
 
   function render() {
-    const active = document.activeElement;
-    const key = main.contains(active) ? active?.dataset?.key : null;
     const top = main.scrollTop;
-    clear(main);
-    if (!d) {
-      main.append(h('div.notice', error ?? 'Loading…'),
-        error && h('div', h('a.btn-line', { href: '#/agents' }, icon('back', 15), 'The agents')));
-      return;
-    }
-    meta.textContent = `${d.name} · ${d.working ? 'working' : d.use?.running ? 'running' : d.ready ? 'ready' : 'not ready'}`;
-    document.title = `${d.name} · Agents · Stable-Imaginer`;
-    append(main, [hero(), h('div.mc-body', rail(), h('div.mc-sections',
-      portraitSection(), personaSection(), toolsSection(), filesSection(), samplingSection(), moreSection()))]);
+    redraw(() => keepFocus(main, () => {
+      clear(main);
+      if (!d) {
+        main.append(h('div.notice', error ?? 'Loading…'),
+          error && h('div', h('a.btn-line', { href: '#/agents' }, icon('back', 15), 'The agents')));
+        return;
+      }
+      meta.textContent = `${d.name} · ${d.working ? 'working' : d.use?.running ? 'running' : d.ready ? 'ready' : 'not ready'}`;
+      document.title = `${d.name} · Agents · Stable-Imaginer`;
+      append(main, [hero(), h('div.mc-body', rail(), h('div.mc-sections',
+        portraitSection(), personaSection(), toolsSection(), filesSection(), samplingSection(), moreSection()))]);
+    }));
+    if (!d) return;
     main.scrollTop = top;
-    if (key) main.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
     track();
   }
 
   // --- the hero and its plate --------------------------------------------------------------
 
   function hero() {
-    const name = h('input.mc-name', {
-      value: d.name, 'aria-label': 'Name', spellcheck: false, dataset: { key: 'name' },
-      onchange: () => name.value.trim() && patch({ name: name.value }), onkeydown: enter,
-    });
+    const name = bindName(h('input.mc-name', {
+      'aria-label': 'Name', spellcheck: false, dataset: { key: 'name' }, onkeydown: enter,
+    }));
     const tags = [d.family && h('span.tag.tag-accent.agent-tag', d.family), d.vision && h('span.tag.tag-outline.agent-tag', 'vision'),
       d.tools && h('span.tag.tag-outline.agent-tag', 'tool calling'), d.default && h('span.tag.tag-outline.agent-tag', 'default')];
     const files = d.files.filter((f) => f.path);
@@ -874,7 +772,7 @@ export function agentScreen({ id, navigate }) {
         h('div.mc-name-row', name,
           h('button.icon-btn.mc-pin', {
             type: 'button', class: d.pinned ? 'on' : '', title: d.pinned ? 'Pinned: unpin' : 'Pin', 'aria-pressed': String(d.pinned),
-            onclick: () => patch({ pinned: !d.pinned }),
+            onclick: () => patch((card) => ({ pinned: !card.pinned })),
           }, icon('pin', 18))),
         h('span.mc-facts', facts.flatMap((f, i) => (i ? [' · ', f] : [f])))),
       plate());
@@ -924,7 +822,7 @@ export function agentScreen({ id, navigate }) {
         kicker = 'Unavailable';
         text = `${use.engine} isn't answering (${use.status}). It is started elsewhere.`;
       } else {
-        actions.push(primary('New conversation', 'chat', () => newConversation()));
+        actions.push(primary('New conversation', 'chat', newConversation, agentChatPending(id)));
       }
       if (use.running && use.launchable) actions.push(secondary(use.needs_restart ? 'Restart' : 'Stop', () => (use.needs_restart ? restart() : stopIt())));
       if (use.default && !d.default) {
@@ -946,23 +844,23 @@ export function agentScreen({ id, navigate }) {
     save(() => api.useAgent(id, { start: true }), `${use.engine} runs ${d.name}`);
   }
 
-  async function restart() {
-    try {
+  function restart() {
+    return save(async () => {
       await api.stopAgent(id);
-      await save(() => api.useAgent(id, { start: true }), `Restarting ${d.use.engine}`);
-    } catch (err) {
-      toast(err.message, { error: true });
-    }
+      return api.useAgent(id, { start: true });
+    }, `Restarting ${d.use.engine}`);
   }
 
   const stopIt = () => save(() => api.stopAgent(id), `${d.use.engine} stopped`);
 
   async function newConversation() {
+    const from = location.hash;
+    const isCurrent = () => !gone && location.hash === from;
     try {
-      const c = await api.createConversationWith(null, id);
-      navigate(`#/c/${c.id}/chat`, { focusBar: true });
+      const conversationId = await createAgentChat(id);
+      if (conversationId && isCurrent()) navigate(convHash(conversationId, 'chat'), { focusBar: true });
     } catch (err) {
-      toast(err.message, { error: true });
+      if (isCurrent()) toast(err.message, { error: true });
     }
   }
 
@@ -1097,15 +995,21 @@ export function agentScreen({ id, navigate }) {
   }
 
   async function paint() {
+    let res;
     try {
-      const res = await api.paintAgent(id);
-      d = res.agent;
-      toast(`${d.name} is painting a self-portrait`, { action: { label: 'Watch', onclick: () => navigate(`#/c/${res.conversation_id}`) } });
-      loadAgents();
+      await editor.run(async () => {
+        res = await api.paintAgent(id);
+        return res.agent;
+      });
     } catch (err) {
-      toast(err.message, { error: true });
+      if (!gone) toast(err.message, { error: true });
+      return;
     }
-    if (!gone) render();
+    loadAgents();
+    if (gone) return;
+    d = editor.card;
+    toast(`${d.name} is painting a self-portrait`, { action: { label: 'Watch', onclick: () => navigate(`#/c/${res.conversation_id}`) } });
+    render();
     schedule();
   }
 
@@ -1120,19 +1024,14 @@ export function agentScreen({ id, navigate }) {
   // --- 02 persona ------------------------------------------------------------------------
 
   function personaSection() {
-    const name = h('input.seed-input.text', {
-      value: d.name, dataset: { key: 'persona-name' }, 'aria-label': 'Name',
-      onchange: () => name.value.trim() && patch({ name: name.value }), onkeydown: enter,
-    });
-    const prompt = h('textarea.seed-input.text.lib-notes.agent-prompt', {
+    const name = bindName(h('input.seed-input.text', {
+      dataset: { key: 'persona-name' }, 'aria-label': 'Name', onkeydown: enter,
+    }));
+    const prompt = bindDraft(h('textarea.seed-input.text.lib-notes.agent-prompt', {
       dataset: { key: 'system-prompt' }, 'aria-label': 'System prompt', rows: 4,
-      onchange: () => {
-        const text = prompt.value.trim();
-        if (text === (d.system_prompt_custom ? d.system_prompt : d.default_system_prompt).trim()) return;
-        patch({ system_prompt: text }, text ? 'System prompt saved' : 'Back to the built-in prompt');
-      },
+    }), d.system_prompt, (value) => ({ system_prompt: value.trim() }), {
+      word: (value) => value.trim() ? 'System prompt saved' : 'Back to the built-in prompt',
     });
-    prompt.value = d.system_prompt;
     const viewerPick = (key, word) => h('button.pick', {
       type: 'button', class: d.viewer === key ? 'on' : '', 'aria-pressed': String(d.viewer === key),
       onclick: () => d.viewer !== key && patch({ viewer: key }),
@@ -1146,7 +1045,13 @@ export function agentScreen({ id, navigate }) {
         h('div.mc-srow.top', h('span.mc-slabel', 'System prompt'),
           h('div.mc-scontrol', prompt),
           d.system_prompt_custom
-            ? h('button.mc-versus.edited', { type: 'button', title: 'Back to the built-in prompt', onclick: () => patch({ system_prompt: '' }, 'Back to the built-in prompt') }, h('i'), 'edited · reset')
+            ? h('button.mc-versus.edited', {
+              type: 'button', title: 'Back to the built-in prompt',
+              onclick: () => {
+                editor.discard('system-prompt');
+                patch({ system_prompt: '' }, 'Back to the built-in prompt');
+              },
+            }, h('i'), 'edited · reset')
             : h('span.mc-versus', 'the built-in one')),
         h('div.mc-srow', h('span.mc-slabel', 'In the viewer'),
           h('div.mc-scontrol', h('div.tray-seg.agent-viewer-seg', { role: 'group', 'aria-label': 'The thought bubble shows' },
@@ -1173,11 +1078,12 @@ export function agentScreen({ id, navigate }) {
 
   function filesSection() {
     const engines = (agentsLib()?.engines ?? []);
-    const enginePick = h('select.input.agent-engine', {
+    const enginePick = bindDraft(h('select.input.agent-engine', {
       'aria-label': 'Engine', dataset: { key: 'engine' },
-      onchange: () => patch({ engine: enginePick.value }, 'Engine changed'),
-    }, h('option', { value: '', selected: !d.engine_set }, `The default chat engine${engines.find((e) => e.default) ? ` (${engines.find((e) => e.default).name})` : ''}`),
-    engines.map((e) => h('option', { value: e.name, selected: d.engine_set === e.name }, `${e.name}${e.link ? ` · on ${e.link}` : ''}${e.launchable ? '' : ' · started elsewhere'}`)));
+    }, h('option', { value: '' }, `The default chat engine${engines.find((e) => e.default) ? ` (${engines.find((e) => e.default).name})` : ''}`),
+    engines.map((e) => h('option', { value: e.name }, `${e.name}${e.link ? ` · on ${e.link}` : ''}${e.launchable ? '' : ' · started elsewhere'}`))),
+    engines.some((e) => e.name === d.engine_set) ? d.engine_set : '', (value) => ({ engine: value }),
+    { event: 'change', word: 'Engine changed' });
     const launchable = d.use?.launchable;
     const rows = d.files.map((f) => fileRow(f, launchable));
     return h('section.mc-section', { id: 'ag-files' },
@@ -1191,12 +1097,14 @@ export function agentScreen({ id, navigate }) {
   function fileRow(f, launchable) {
     const bad = !!(f.path && f.problem);
     const job = jobFor(f.key);
+    const last = !job && !f.path && downloads.find((entry) => entry.assign.includes(destination + f.key));
+    const failure = downloadFailure(last);
     // An engine started elsewhere loads its own files: say what it runs instead.
     const elsewhere = launchable === false && !f.path;
     const shown = f.path ? fileName(f.path)
       : elsewhere ? (f.key === 'model' ? (d.model ? fileName(d.model) : `What ${d.use?.engine ?? 'its engine'} runs`) : 'As its engine has it')
         : f.key === 'chat_template' ? 'The one in the model' : 'Not set';
-    const note = bad ? `${f.problem}.` : [
+    const note = bad ? `${f.problem}.` : failure || [
       f.source?.repo && `From ${f.source.repo}`,
       elsewhere && f.key === 'model' && `Reported by ${d.use?.engine ?? 'its engine'}`,
       f.key === 'mmproj' && f.required && !f.path && 'Its repo has one: with it, it sees images.',
@@ -1206,8 +1114,8 @@ export function agentScreen({ id, navigate }) {
       h('span.mc-slot', h('b', f.what[0].toUpperCase() + f.what.slice(1)), h('span.mc-flag', f.flag)),
       h('span.mc-file-name',
         h('span.mc-path', { title: f.path ?? '' }, shown),
-        note && h('span.mc-muted', { class: bad ? 'accent' : '' }, note)),
-      job ? h('span.mc-size.accent', `↓ ${Math.floor((100 * job.done_bytes) / (job.total_bytes || 1))}%`) : h('span.mc-size', bytes(f.size_bytes)),
+        note && h('span.mc-muted', { class: bad || failure ? 'accent' : '' }, note)),
+      job ? h('span.mc-size.accent', { dataset: { download: f.key } }, downloadProgress(job)) : h('span.mc-size', bytes(f.size_bytes)),
       launchable !== false || f.path
         ? h('button.mc-link', { type: 'button', onclick: (e) => changeMenu(e.currentTarget, f) }, f.path ? 'Change' : 'Set')
         : h('span'));
@@ -1240,12 +1148,16 @@ export function agentScreen({ id, navigate }) {
     }))?.trim();
     if (!ref) return;
     try {
-      const n = await downloadInto(id, ref, [f.key]);
+      let n;
+      await editor.run(async (card) => {
+        n = await downloadInto(id, ref, [f.key]);
+        return n ? card : api.agent(id);
+      });
+      if (gone) return;
+      d = editor.card;
       toast(n ? `Downloading into ${d.name}` : 'Set from this machine');
-      await followDownloads();
-      d = await api.agent(id);
     } catch (err) {
-      toast(err.message, { error: true });
+      if (!gone) toast(err.message, { error: true });
     }
     if (!gone) render();
     schedule();
@@ -1257,22 +1169,28 @@ export function agentScreen({ id, navigate }) {
     const rows = SAMPLING.map(([key, word, step]) => {
       const own = d.sampling[key];
       const engine = d.engine_sampling[key];
-      const input = h('input.seed-input', {
-        type: 'number', step: String(step), value: own ?? '', placeholder: engine != null ? String(engine) : 'engine’s',
-        dataset: { key: `s-${key}` }, 'aria-label': word,
-        onchange: () => patch({ sampling: { [key]: input.value === '' ? null : Number(input.value) } }),
+      const field = `s-${key}`;
+      const input = bindDraft(h('input.seed-input', {
+        type: 'number', step: String(step), placeholder: engine != null ? String(engine) : 'engine’s',
+        dataset: { key: field }, 'aria-label': word,
         onkeydown: enter,
-      });
+      }), own, (value) => ({ sampling: { [key]: value === '' ? null : Number(value) } }));
       return h('div.mc-srow', h('span.mc-slabel', word),
         h('div.mc-scontrol', h('span.seed-field.agent-num', input)),
         own != null
-          ? h('button.mc-versus.edited', { type: 'button', onclick: () => patch({ sampling: { [key]: null } }) }, h('i'), `${engine != null ? `engine ${engine}` : 'the engine’s'} · reset`)
+          ? h('button.mc-versus.edited', {
+            type: 'button',
+            onclick: () => {
+              editor.discard(field);
+              patch({ sampling: { [key]: null } });
+            },
+          }, h('i'), `${engine != null ? `engine ${engine}` : 'the engine’s'} · reset`)
           : h('span.mc-versus', engine != null ? `the engine’s, ${engine}` : 'the engine’s default'));
     });
-    const ctx = h('input.seed-input', {
-      type: 'number', step: '1024', min: '0', value: d.context ?? '', placeholder: 'the model’s', dataset: { key: 'context' }, 'aria-label': 'Context size',
-      onchange: () => patch({ context: ctx.value === '' ? 0 : Number(ctx.value) }, 'Context size saved'), onkeydown: enter,
-    });
+    const ctx = bindDraft(h('input.seed-input', {
+      type: 'number', step: '1024', min: '0', placeholder: 'the model’s', dataset: { key: 'context' }, 'aria-label': 'Context size',
+      onkeydown: enter,
+    }), d.context, (value) => ({ context: Number(value) }), { word: 'Context size saved' });
     return h('section.mc-section', { id: 'ag-sampling' },
       sectionHead('Sampling', 'Sent with each of its requests, over the engine’s own.'),
       h('div.mc-table', rows,
@@ -1282,11 +1200,9 @@ export function agentScreen({ id, navigate }) {
   }
 
   function moreSection() {
-    const notes = h('textarea.seed-input.text.lib-notes.agent-prompt', {
+    const notes = bindDraft(h('textarea.seed-input.text.lib-notes.agent-prompt', {
       dataset: { key: 'notes' }, rows: 3, placeholder: 'Anything to remember about it', 'aria-label': 'Notes',
-      onchange: () => patch({ notes: notes.value }),
-    });
-    notes.value = d.notes;
+    }), d.notes, (value) => ({ notes: value }));
     return h('section.mc-section', { id: 'ag-more' },
       sectionHead('Notes', null),
       notes,
@@ -1313,11 +1229,15 @@ export function agentScreen({ id, navigate }) {
   const agentsLib = () => lib;
   loadAgents().then((l) => { lib = l; if (d && !gone) render(); });
   load();
+  const stopWatching = watchDownloads(updateDownloads);
+  const stopWatchingChat = on(`agent-chat:${id}`, render);
   return {
     el,
     destroy() {
       gone = true;
       clearTimeout(poll);
+      stopWatching();
+      stopWatchingChat();
       status.destroy();
       strip.destroy();
       document.title = 'Stable-Imaginer';

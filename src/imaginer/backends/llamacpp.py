@@ -6,8 +6,10 @@ default in current llama-server) and ``modalities.vision`` (only when started wi
 ``--mmproj``). Configured ``declared_capabilities`` can only narrow that.
 """
 
+import asyncio
 import time
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import PurePath
 from typing import Any
 
@@ -35,7 +37,48 @@ def expected_capabilities(config: LlamaCppBackendConfig) -> set[Capability]:
     return offered & declared if declared is not None else offered
 
 
+class ChatAdmission:
+    """Drain active requests and queue new ones while the model is off the GPU."""
+
+    def __init__(self) -> None:
+        self._exclusive = asyncio.Lock()
+        self._open = asyncio.Event()
+        self._open.set()
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._active = 0
+
+    @property
+    def paused(self) -> bool:
+        return not self._open.is_set()
+
+    @asynccontextmanager
+    async def request(self) -> AsyncIterator[None]:
+        while not self._open.is_set():
+            await self._open.wait()
+        self._active += 1
+        self._idle.clear()
+        try:
+            yield
+        finally:
+            self._active -= 1
+            if self._active == 0:
+                self._idle.set()
+
+    @asynccontextmanager
+    async def drain(self) -> AsyncIterator[None]:
+        async with self._exclusive:
+            self._open.clear()
+            try:
+                await self._idle.wait()
+                yield
+            finally:
+                self._open.set()
+
+
 class LlamaCppBackend:
+    admission: ChatAdmission | None = None
+
     def __init__(
         self,
         name: str,
@@ -101,7 +144,11 @@ class LlamaCppBackend:
             body["parallel_tool_calls"] = False  # one tool at a time keeps turns simple
             if req.tool_choice is not None:
                 body["tool_choice"] = req.tool_choice
-        async with self._transport.stream("POST", "/v1/chat/completions", json=body) as response:
+        admission = self.admission.request() if self.admission is not None else nullcontext()
+        async with (
+            admission,
+            self._transport.stream("POST", "/v1/chat/completions", json=body) as response,
+        ):
             content_type = response.headers.get("content-type", "")
             if "text/event-stream" not in content_type:
                 raise EngineError(

@@ -471,6 +471,10 @@ class OrchestrationConfig(_Strict):
         default=15.0, ge=0, description="Re-probe an engine before use if its probe is older."
     )
     qa: QAConfig = Field(default_factory=QAConfig)
+    shared_gpu_recovery: dict[BackendName, BackendName] = Field(
+        default_factory=dict,
+        description="Map each local sdcpp backend to the managed llamacpp backend on its GPU.",
+    )
 
 
 class ContextConfig(_Strict):
@@ -645,6 +649,19 @@ class Settings(BaseSettings):
                     f"routing.{task} needs an {expected.value} backend, "
                     f"but '{name}' is a {backend_kind(backend).value} backend"
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _check_shared_gpu_recovery(self) -> "Settings":
+        for image, chat in self.orchestration.shared_gpu_recovery.items():
+            image_config, chat_config = self.backends.get(image), self.backends.get(chat)
+            if not isinstance(image_config, SdCppBackendConfig) or not isinstance(
+                chat_config, LlamaCppBackendConfig
+            ):
+                raise ValueError("shared_gpu_recovery pairs must name sdcpp and llamacpp backends")
+            for config in (image_config, chat_config):
+                if not is_loopback_host(urlsplit(config.base_url).hostname or ""):
+                    raise ValueError("shared_gpu_recovery requires local engine endpoints")
         return self
 
     @model_validator(mode="after")

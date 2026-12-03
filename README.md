@@ -584,6 +584,25 @@ The browser argument editor's regression tests use Node.js 22 (no npm dependenci
 node --test tests/web/argv.test.mjs
 ```
 
+The import, autosave, download, artifact pagination, engine log, and turn recovery regressions run in Chromium with a simulated API.
+The live Chromium smoke tests start FastAPI, a fake llama-server, and a fake sd-server on
+loopback with temporary storage. They check that replies stream before completion, resume
+after a disconnect, and survive reload. Uploaded images and images selected from the artifact
+library reach the chat engine and remain attached after reload. Image mentions still open the
+intended attachment after reload, and Send retries reuse uploaded attachments. LoRA mentions
+pass their chosen weights to the image engine and survive reload. Prompt edits and image retries
+create separate branches.
+After reload, follow-ups stay on the branch where they were sent, and images from generations,
+masked and unmasked edits, and retries are still visible. A job cancelled before producing an
+image leaves the viewer empty.
+
+```bash
+uv sync --locked
+npm ci --prefix tests/web
+npm exec --prefix tests/web -- playwright-core install chromium
+node --test tests/web/*.test.mjs
+```
+
 ```bash
 uv run ruff check
 ```

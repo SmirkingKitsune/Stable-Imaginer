@@ -8,9 +8,10 @@
 import { api, setImage } from './api.js';
 import { connectionStrip, toast } from './chrome.js';
 import { corners, h, icon, iconButton, clear } from './dom.js';
+import { createMaskUpload } from './mask-upload.js';
 import { convHash } from './origin.js';
 import { promptBar } from './promptbar.js';
-import { byLabel, draft, ensureLoaded, running, send, stop } from './store.js';
+import { byLabel, draft, ensureLoaded, on, running, send, stop } from './store.js';
 
 const WORK_MAX = 1024; // the painting canvas's longer side; the upload is scaled to the image
 const HISTORY = 20;
@@ -24,8 +25,8 @@ export function maskScreen({ id, label, navigate }) {
   let size = 34; // brush diameter, screen px
   let viewMode = 'overlay'; // overlay | mask | image
   let drawing = null; // last point while a stroke is down
-  let uploaded = null; // the mask artifact, once attached
-  let dirty = false;
+  let coverage = 0;
+  const maskUpload = createMaskUpload({ upload, onChange: renderUpload });
   const history = [];
   const chat = convHash(id, 'chat');
   const accent = getComputedStyle(document.documentElement).getPropertyValue('--color-accent').trim() || '#5980a6';
@@ -109,16 +110,20 @@ export function maskScreen({ id, label, navigate }) {
     draftKey: id,
     placeholder: `Edit ${label}: what should change in the painted area…`,
     isBusy: () => running(id),
-    pending: () => (uploaded ? [] : [{ label: 'new mask', src: 'mask · pending', thumb: pendingThumb }]),
-    onSubmit: async (msg) => {
-      const mask = await upload();
+    canSubmit: () => !!image && !maskUpload.busy,
+    pending: () => (maskUpload.artifact ? [] : [{ label: 'new mask', src: 'mask · pending', thumb: pendingThumb }]),
+    onSubmit: (msg) => maskUpload.use(async (mask, isCurrent) => {
       // One mask per message: this one replaces any attached earlier.
-      const attachments = [...msg.attachments.filter((a) => a.artifact?.kind !== 'mask'), { artifact: mask }];
+      const attachments = msg.attachments.filter((a) => a.artifact?.kind !== 'mask');
+      if (!attachments.some((a) => a.artifact?.id === image.id)) attachments.unshift({ artifact: image });
+      attachments.push({ artifact: mask });
       await send(id, { ...msg, attachments, options: { ...msg.options, mask: mask.label } });
-      navigate(chat);
-    },
+      if (isCurrent()) navigate(chat);
+      else if (el.isConnected) toast('Sent the earlier mask. Your newer strokes are still here.');
+    }),
     onStop: () => stop(id),
   });
+  const unsubscribeTurn = on('turns', bar.refresh);
   const strip = connectionStrip({ turnRunning: () => running(id) });
   const dock = h('div.dock.mask-dock', bar.el);
   const el = h('div.screen.mask-editor', header, strip.el, bodyEl, dock);
@@ -180,10 +185,9 @@ export function maskScreen({ id, label, navigate }) {
       total += 1;
       if (data[i] > 127) on += 1;
     }
-    const pct = total ? Math.round((on / total) * 100) : 0;
-    coverageOut.textContent = `${pct}% of image · ${image.width}×${image.height}`;
-    attachBtn.disabled = pct === 0 && !uploaded;
-    return pct;
+    coverage = total ? Math.round((on / total) * 100) : 0;
+    coverageOut.textContent = `${coverage}% of image · ${image.width}×${image.height}`;
+    updateAttachButton();
   }
 
   function snapshot() {
@@ -213,14 +217,9 @@ export function maskScreen({ id, label, navigate }) {
   }
 
   function changed() {
-    dirty = true;
-    if (uploaded) {
-      // Painting after attaching makes a new mask on the next attach or send.
-      uploaded = null;
-      maskName.textContent = 'new mask';
-      renderSentAs();
-      bar.refreshAtts();
-    }
+    const hadSavedMask = !!maskUpload.artifact;
+    maskUpload.edit();
+    if (hadSavedMask) renderUpload();
     paint();
   }
 
@@ -313,14 +312,25 @@ export function maskScreen({ id, label, navigate }) {
   }
 
   function renderSentAs() {
-    sentAs.textContent = `images=["${label}"] mask="${uploaded?.label ?? 'mask-?'}"`;
+    sentAs.textContent = `images=["${label}"] mask="${maskUpload.artifact?.label ?? 'mask-?'}"`;
   }
 
   // --- upload and leave ------------------------------------------------------------------
 
+  function updateAttachButton() {
+    attachBtn.disabled = maskUpload.busy || (coverage === 0 && !maskUpload.artifact);
+  }
+
+  function renderUpload() {
+    maskName.textContent = maskUpload.artifact?.label ?? 'new mask';
+    renderSentAs();
+    updateAttachButton();
+    bar.refreshAtts();
+    bar.refresh();
+  }
+
   /** The mask as a PNG at the image's size: white where painted, black elsewhere. */
   async function upload() {
-    if (uploaded) return uploaded;
     const out = document.createElement('canvas');
     out.width = image.width;
     out.height = image.height;
@@ -329,30 +339,25 @@ export function maskScreen({ id, label, navigate }) {
     g.fillRect(0, 0, out.width, out.height);
     g.drawImage(work, 0, 0, out.width, out.height);
     const blob = await new Promise((resolve) => out.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('Could not encode the mask as a PNG.');
     const file = new File([blob], `${label}-mask.png`, { type: 'image/png' });
     const artifact = await api.upload(id, file, { kind: 'mask', maskFor: label });
     c.artifacts.set(artifact.id, artifact);
-    uploaded = artifact;
-    dirty = false;
-    maskName.textContent = artifact.label;
-    renderSentAs();
-    bar.refreshAtts();
     return artifact;
   }
 
   async function attach() {
-    attachBtn.disabled = true;
     try {
-      const mask = await upload();
-      const d = draft(id);
-      const stale = d.attachments.filter((a) => a.artifact?.kind === 'mask');
-      for (const a of stale) d.attachments.splice(d.attachments.indexOf(a), 1);
-      bar.addArtifact(image, { first: true, prefill: `Edit @${label}: ` });
-      bar.addArtifact(mask);
-      navigate(chat, { focusBar: true });
+      await maskUpload.use((mask) => {
+        const d = draft(id);
+        const stale = d.attachments.filter((a) => a.artifact?.kind === 'mask');
+        for (const a of stale) d.attachments.splice(d.attachments.indexOf(a), 1);
+        bar.addArtifact(image, { first: true, prefill: `Edit @${label}: ` });
+        bar.addArtifact(mask);
+        navigate(chat, { focusBar: true });
+      });
     } catch (err) {
-      toast(`Couldn't attach the mask: ${err.message}`, { error: true });
-      attachBtn.disabled = false;
+      if (el.isConnected) toast(`Couldn't attach the mask: ${err.message}`, { error: true });
     }
   }
 
@@ -377,7 +382,7 @@ export function maskScreen({ id, label, navigate }) {
   };
   document.addEventListener('keydown', onKey);
   window.addEventListener('resize', layout);
-  const beforeUnload = (e) => { if (dirty) e.preventDefault(); };
+  const beforeUnload = (e) => { if (maskUpload.dirty) e.preventDefault(); };
   window.addEventListener('beforeunload', beforeUnload);
 
   setTool('brush');
@@ -413,6 +418,8 @@ export function maskScreen({ id, label, navigate }) {
     el,
     bar,
     destroy() {
+      maskUpload.close();
+      unsubscribeTurn();
       document.removeEventListener('keydown', onKey);
       window.removeEventListener('resize', layout);
       window.removeEventListener('beforeunload', beforeUnload);

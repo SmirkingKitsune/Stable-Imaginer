@@ -16,10 +16,15 @@
 
 import { api, setImage, setImageUrl } from './api.js';
 import { formatArgv, parseArgv } from './argv.js';
+import { bindCardDrafts, createCardEditor } from './card-editor.js';
 import { connectionStrip, dialog, menu, modal, statusLine, toast } from './chrome.js';
-import { append, corners, h, icon, iconButton, clear } from './dom.js';
+import { append, corners, h, icon, iconButton, clear, keepFocus } from './dom.js';
 import { ago, plural } from './format.js';
-import { hubDialog, looksLikeRef, modelTarget } from './hub.js';
+import { hubDialog, modelTarget } from './hub.js';
+import { downloadAssignedTo, downloadFailure, downloadJobs, isActiveDownload, isDownloadProgress, startHubDownload, watchDownloads } from './hub-downloads.js';
+import { importDownloadResult } from './import-dialog.js';
+import { fileName, hubPick, isDecoder, looksLikeRef, MAIN_SLOTS, needUnits, onDisk, refParts, sourceLabel } from './model-files.js';
+import { createModelImport, unitKey, unitOrder } from './model-import.js';
 import { lastPlace, loadBackends, loadModels } from './store.js';
 
 const VAE_FORMATS = ['', 'auto', 'flux', 'sd3', 'flux2', 'wan'];
@@ -27,61 +32,15 @@ const SAMPLERS = ['euler', 'euler_a', 'heun', 'dpm2', 'dpm++2s_a', 'dpm++2m', 'd
   'ddim_trailing', 'tcd', 'res_multistep', 'res_2s', 'er_sde'];
 const SCHEDULERS = ['discrete', 'karras', 'exponential', 'ays', 'gits', 'sgm_uniform', 'simple', 'smoothstep',
   'kl_optimal', 'lcm', 'bong_tangent', 'flux', 'beta'];
-const MAIN_SLOTS = ['model', 'diffusion_model', 'uncond_diffusion_model'];
 const ASPECTS = [[1, 1], [4, 3], [3, 4], [16, 9], [9, 16]];
 const CAPS = { t2i: 'text to image', edit: 'editing', multi_ref: 'several references', rgba: 'transparency', lora: 'LoRA' };
 const WORDS = ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'];
-const MODEL_FILE = /\.(gguf|safetensors|sft|ckpt|pt|pth|bin)$/i;
-
-/** A Hub source as a button says it: its file (or folder) when it names one, else its repo. */
-function sourceLabel(ref) {
-  const [path, quant] = ref.replace(/^hf:\/\//, '').split(':');
-  const parts = path.split('/');
-  return parts.length > 2 ? `${parts[0]}/…/${parts[parts.length - 1]}` : quant ? `${parts[1]}:${quant}` : path;
-}
-
-/** A Hub reference's repo, quant and path within the repo (mirrors hub/refs.py loosely). */
-function refParts(ref) {
-  let v = ref.trim().replace(/^hf:\/\//, '').replace(/^https?:\/\/(www\.)?(huggingface\.co|hf\.co)\//, '').replace(/^models\//, '');
-  const parts = v.split('/');
-  let quant = null;
-  if (parts[1]?.includes(':')) [parts[1], quant] = parts[1].split(':');
-  let path = parts.slice(2);
-  if (['resolve', 'blob', 'tree'].includes(path[0])) path = path.slice(2);
-  v = parts.slice(0, 2).join('/');
-  return { repo: v, quant, path: path.join('/') };
-}
-
-/** The variant of a repo a reference names: by its path, else by its quant. */
-function variantFor(r, ref) {
-  const { quant, path } = refParts(ref);
-  return r.variants.find((v) => path && (v.id === path || v.files?.some((f) => f.path === path)))
-    ?? r.variants.find((v) => path && v.id.startsWith(`${path}/`))
-    ?? r.variants.find((v) => quant && v.quant && v.quant.toLowerCase() === quant.toLowerCase())
-    ?? null;
-}
-
-/** What a reference downloads, matched to a card's slot when the card is given. */
-async function hubPick(ref, { model = null, slot = null } = {}) {
-  const r = await api.hubRepo(ref, null, model);
-  let v = null;
-  if (model && slot) {
-    const role = r.roles.find((x) => x.key === slot);
-    const id = role?.suggested ?? role?.candidates?.[0];
-    v = r.variants.find((x) => x.id === id) ?? null;
-  }
-  v ??= variantFor(r, ref);
-  return v && { repo: r.id, sha: r.sha ?? null, variant: v.id, name: v.name, size_bytes: v.size_bytes ?? null, local: v.local?.path ?? null };
-}
-
 const bytes = (n) => (n == null ? '' : n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB`
   : n >= 1e6 ? `${Math.round(n / 1e6)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
-const fileName = (path) => (path ? path.split(/[\\/]/).pop() : '');
 const enter = (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') e.target.blur(); };
 const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 const pct = (score) => `${Math.round(score * 100)}%`;
 const article = (word) => (/^[aeiou]/i.test(word) ? 'an' : 'a');
-const isDecoder = (slot) => /vae|tae/.test(slot);
 const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes('Files');
 const jobPct = (job) => (job.state === 'queued' ? 'queued' : `↓ ${Math.floor((100 * job.done_bytes) / (job.total_bytes || 1))}%`);
 
@@ -103,67 +62,9 @@ function slotName(c, familyName = null) {
   return { kicker: cap(what), short: cap(what), heading: cap(what) };
 }
 
-/** What a family must have, as units: a required slot alone, or a group ("vae or tae"). */
-function needUnits(slots, groups, main = null) {
-  const grouped = new Set(groups.flat());
-  const out = [];
-  for (const c of slots) if ((c.required || (c.slot ?? c.id) === main) && !grouped.has(c.slot ?? c.id)) out.push([c]);
-  for (const g of groups) {
-    const unit = slots.filter((c) => g.includes(c.slot ?? c.id));
-    if (unit.length) out.push(unit);
-  }
-  return out;
-}
-
-/** Files already here that can fill any of these slots, its kin's first: cards of the same
- * family group (FLUX.1 dev and schnell share their encoders and VAE). */
-function onDisk(lib, slots, { except = null, family = null } = {}) {
-  if (slots.some((s) => MAIN_SLOTS.includes(s))) return [];
-  const cards = new Map((lib?.items ?? []).map((i) => [i.id, i]));
-  const fams = new Map((lib?.families ?? []).map((f) => [f.id, f]));
-  // Kin share the file a slot holds: the same family, or one of its group that labels the
-  // slot alike. Qwen-Image's text encoder ("Qwen 2.5 VL 7B") is not Qwen-Image-2.1's.
-  const kin = (other, slot) => {
-    if (other == null || family == null) return false;
-    if (other === family) return true;
-    const a = fams.get(other);
-    const b = fams.get(family);
-    if (a?.group == null || a.group !== b?.group) return false;
-    const key = slot === 'llm_vision' ? 'llm' : slot; // a vision projector goes with its encoder
-    const la = a.slot_labels?.[key];
-    const lb = b.slot_labels?.[key];
-    return la != null && la === lb;
-  };
-  return (lib?.components ?? [])
-    .filter((s) => s.exists && s.path !== except && s.slots.some((x) => slots.includes(x)))
-    .map((s) => {
-      const slot = slots.find((x) => s.slots.includes(x));
-      return {
-        ...s,
-        slot,
-        names: s.cards.map((id) => cards.get(id)?.name ?? id),
-        same: s.cards.some((id) => kin(cards.get(id)?.family, slot)),
-      };
-    })
-    .sort((a, b) => (b.same - a.same) || (b.cards.length - a.cards.length));
-}
-
 const same = (a, b) => (a ?? null) === (b ?? null)
   || (typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) < 1e-9)
   || (a != null && b != null && JSON.stringify(a) === JSON.stringify(b));
-
-/** Rebuild root with build(), keeping focus (and the caret) on the field with the same data-key. */
-function keepFocus(root, build) {
-  const active = document.activeElement;
-  const key = root.contains(active) ? active?.dataset?.key : null;
-  const caret = key && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;
-  build();
-  if (!key) return;
-  const el = root.querySelector(`[data-key="${CSS.escape(key)}"]`);
-  if (!el) return;
-  el.focus({ preventScroll: true });
-  if (caret) try { el.setSelectionRange(...caret); } catch { /* not a text field */ }
-}
 
 function stateChip(item) {
   if (item.ready) return h('span.state.done', 'READY');
@@ -199,7 +100,8 @@ export function modelsScreen({ navigate }) {
     oninput: () => { query = search.value.trim().toLowerCase(); render(); },
     onkeydown: (e) => { if (e.key === 'Escape') { search.value = ''; query = ''; render(); search.blur(); } },
   });
-  const add = h('button.btn.btn-primary.blueprint.engine-go', { type: 'button', onclick: () => importWizard(lib, navigate) },
+  const openImport = () => importWizard(lib, navigate, refresh);
+  const add = h('button.btn.btn-primary.blueprint.engine-go', { type: 'button', onclick: openImport },
     corners(), icon('plus', 14), h('span.only-wide', 'Import a model'));
   const header = h('header.topbar.sub',
     iconButton('back', 'Back', () => navigate(lastPlace())),
@@ -240,7 +142,7 @@ export function modelsScreen({ navigate }) {
       body.append(h('div.notice.lib-empty',
         h('span.eyebrow.accent', 'No models yet'),
         h('span', 'Import a model file from this machine or Hugging Face: its family is detected, and the card lists the files it still needs.'),
-        h('div.lib-empty-actions', h('button.btn-line', { type: 'button', onclick: () => importWizard(lib, navigate) }, icon('plus', 15), 'Import a model'))));
+        h('div.lib-empty-actions', h('button.btn-line', { type: 'button', onclick: openImport }, icon('plus', 15), 'Import a model'))));
       return;
     }
     const list = lib.items.filter(searched);
@@ -298,82 +200,92 @@ export function modelsScreen({ navigate }) {
 // --- importing: source, family, files ----------------------------------------------------------
 
 /** Make a card in three steps: where the model is, which family it is, what else it needs. */
-function importWizard(lib, navigate) {
-  // Open at once (a slow library read must not invite a second click); the families and the
-  // library arrive while the source is picked.
-  let families = [];
-  let famById = new Map();
-  const ready = Promise.all([api.modelFamilies(), lib ?? loadModels()]).then(([list, library]) => {
-    families = list;
-    famById = new Map(list.map((f) => [f.id, f]));
-    lib = library;
-  });
-  ready.catch((err) => {
-    toast(err.message, { error: true });
-    box?.close();
-  });
-  const st = {
-    step: 1,
-    text: '', // the path field
-    source: null, // {kind: 'path', path, name, size_bytes} | {kind: 'ref', ref, name, repo?, sha?, variant?, size_bytes?}
-    note: null, // {text, warn} under the drop zone
-    found: [], // paths a dropped file's name matched
-    busy: false,
-    detected: null,
-    family: '',
-    browse: false, // every family in a picker, not only the guesses
-    fam: null, // the chosen family in full
-    main: null,
-    units: [],
-    choices: {}, // unit key -> {kind: 'file'|'hub'|'none', slot, path?, ref?, pick?, mine?, auto?, picked?}
-    sel: null,
-    name: '',
-    named: false,
-    hub: new Map(), // ref -> what it downloads (null: asking; false: unknown)
-  };
+function importWizard(lib, navigate, refresh) {
   let box;
-  modal((close) => {
+  const workflow = createModelImport(lib, {
+    loadLibrary: loadModels,
+    onChange: () => {
+      if (state.phase === 'done') openCard();
+      else render();
+    },
+    onError: (error, { fatal = false } = {}) => {
+      toast(error.message, { error: true });
+      if (fatal) close();
+    },
+    onSaved: refresh,
+  });
+  const state = workflow.state;
+  const { isGap, disk, hubInfo, firstChoice, choose } = workflow;
+  const famInfo = (id) => state.families.find((family) => family.id === id);
+  const famName = () => famInfo(state.family)?.name ?? state.familyDetails?.name ?? state.family;
+  const busy = () => state.phase !== 'editing';
+
+  const layer = modal(() => {
     box = h('div.dialog.blueprint.mi', { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Import a model' });
-    box.close = close;
     render();
     return box;
-  });
+  }, { onDismiss: workflow.dispose });
 
-  const famName = () => famById.get(st.family)?.name ?? st.fam?.name ?? st.family;
-  const unitKey = (u) => u[0].slot;
-  const isGap = (u) => {
-    const c = st.choices[unitKey(u)];
-    return !(c.mine || c.auto || c.picked);
-  };
-  const disk = (u) => onDisk(lib, u.map((c) => c.slot), { family: st.family });
-  const hubInfo = (c) => (c.kind === 'hub' ? (c.pick ?? st.hub.get(c.ref) ?? null) || null : null);
+  function close() {
+    workflow.dispose();
+    layer.close();
+  }
+
+  function openCard(failure = null) {
+    const { card, queuedCount } = state;
+    close();
+    navigate(`#/models/${card.id}`);
+    if (failure) {
+      const { slot, ref } = failure.choice;
+      hubDialog(modelTarget(card, slot), { ref, onChange: refresh });
+    } else if (state.phase === 'done') {
+      toast(queuedCount ? `Made ${card.name} · downloading ${plural(queuedCount, 'file')}` : `Made ${card.name}`);
+    }
+  }
 
   function render() {
-    if (!box) return;
     keepFocus(box, () => {
       clear(box).append(...corners());
-      const body = st.step === 1 ? sourceStep() : st.step === 2 ? familyStep() : filesStep();
+      if (state.card) {
+        append(box, downloadResult());
+        return;
+      }
+      const body = state.step === 1 ? sourceStep() : state.step === 2 ? familyStep() : filesStep();
       append(box, [steps(), h('div.mi-main', body), foot()]);
+    });
+    if (state.phase === 'retry') box.querySelector('.mi-go').focus();
+  }
+
+  function downloadResult() {
+    const failures = state.failedDownloads;
+    const slotTitle = (slot) => slotName(state.units.flat().find((component) => component.slot === slot) ?? { slot }).heading;
+    return importDownloadResult({
+      name: state.card.name,
+      queuing: state.phase === 'queuing',
+      failures: failures.map(({ choice, message }) => ({ name: slotTitle(choice.slot), message })),
+      openLabel: 'Open model card', onOpen: () => openCard(), onRetry: workflow.retry,
+      alternative: { label: 'Choose a file on Hugging Face', onClick: () => openCard(failures[0]) },
     });
   }
 
   // --- the step bar ------------------------------------------------------------------------
 
   function steps() {
-    const guess = st.detected?.guesses.find((g) => g.family === st.family);
-    const found = st.units.filter((u) => !isGap(u) && st.choices[unitKey(u)].kind !== 'none').length;
+    const guess = state.detection?.guesses.find((g) => g.family === state.family);
+    const found = state.units.filter((u) => !isGap(u) && state.choices[unitKey(u)].kind !== 'none').length;
     const cells = [
-      { word: 'Source', ask: 'Where is the model?', done: st.source?.name ?? 'No file yet', mono: !!st.source },
-      { word: 'Family', ask: 'Which model is it?', done: st.family ? `${famName()}${guess ? ` · ${pct(guess.score)}` : ''}` : '' },
-      { word: 'Files', ask: st.step === 3 ? `${found} of ${st.units.length} found` : 'What else it needs' },
+      { word: 'Source', ask: 'Where is the model?', done: state.source?.name ?? 'No file yet', mono: !!state.source },
+      { word: 'Family', ask: 'Which model is it?', done: state.family ? `${famName()}${guess ? ` · ${pct(guess.score)}` : ''}` : '' },
+      { word: 'Files', ask: state.step === 3 ? `${found} of ${state.units.length} found` : 'What else it needs' },
     ];
     return h('div.mi-steps', cells.map((c, i) => {
       const n = i + 1;
-      const now = st.step === n;
-      const past = st.step > n;
+      const now = state.step === n;
+      const past = state.step > n;
       return h(past ? 'button.mi-step.done' : 'div.mi-step', {
         class: now ? 'now' : '', type: past ? 'button' : null, 'aria-current': now ? 'step' : null,
-        title: past ? `Back to ${c.word.toLowerCase()}` : null, onclick: past ? () => { st.step = n; render(); } : null,
+        title: past ? `Back to ${c.word.toLowerCase()}` : null,
+        disabled: past && busy(), onclick: past ? () => workflow.back(n) : null,
       },
       h('span.mi-step-n', `0${n}${past ? ' ✓' : ''} ${c.word.toUpperCase()}`),
       h(past && c.mono ? 'span.mi-step-v.mono' : 'span.mi-step-v', past ? c.done : c.ask));
@@ -381,44 +293,44 @@ function importWizard(lib, navigate) {
   }
 
   function foot() {
-    const cancel = h('button.btn.btn-ghost.mi-btn', { type: 'button', onclick: () => box.close() }, 'Cancel');
-    const back = (n) => h('button.btn.btn-ghost.mi-btn', { type: 'button', onclick: () => { st.step = n; render(); } }, 'Back');
+    const cancel = h('button.btn.btn-ghost.mi-btn', { type: 'button', onclick: close }, 'Cancel');
+    const back = (n) => h('button.btn.btn-ghost.mi-btn', { type: 'button', disabled: busy(), onclick: () => workflow.back(n) }, 'Back');
     const primary = (label, onclick, disabled = false) => h('button.btn.btn-primary.blueprint.mi-btn.mi-go', {
-      type: 'button', disabled: disabled || st.busy, onclick,
+      type: 'button', disabled: disabled || busy(), onclick,
     }, corners(), label);
-    if (st.step === 1) {
+    if (state.step === 1) {
       return h('div.mi-foot',
-        h('span.mi-foot-text', 'Or ', h('button.link-btn', { type: 'button', onclick: fromFamily }, 'start from a family'), ' and add files later.'),
+        h('span.mi-foot-text', 'Or ', h('button.link-btn', { type: 'button', disabled: busy(), onclick: workflow.fromFamily }, 'start from a family'), ' and add files later.'),
         h('span.spacer'), cancel,
-        primary(st.busy ? 'Reading…' : 'Next: family', () => next(), !st.text.trim()));
+        primary(busy() ? 'Reading…' : 'Next: family', workflow.detect, !state.sourceText.trim()));
     }
-    if (st.step === 2) {
+    if (state.step === 2) {
       return h('div.mi-foot', back(1), h('span.spacer'), cancel,
-        primary(st.busy ? 'Reading…' : 'Next: files', () => goFiles(), !st.family));
+        primary(busy() ? 'Reading…' : 'Next: files', workflow.goFiles, !state.family));
     }
     const s = summary();
     const name = h('input.seed-input.text', {
-      value: st.name, placeholder: famName(), 'aria-label': 'Name', spellcheck: false, dataset: { key: 'mi-name' },
-      oninput: () => { st.name = name.value; st.named = true; },
-      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); create(); } },
+      value: state.name, placeholder: famName(), 'aria-label': 'Name', spellcheck: false, dataset: { key: 'mi-name' },
+      readOnly: busy(), oninput: () => workflow.setName(name.value),
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); workflow.save(); } },
     });
     return h('div.mi-foot',
       back(2),
       h('label.mi-name', h('span.eyebrow', 'Name'), h('span.seed-field', name)),
       h('span.mi-foot-text.mi-status', { class: s.ready ? 'ok' : '' }, s.text),
-      primary(st.busy ? 'Making it…' : s.button, () => create()));
+      primary(state.phase === 'saving' ? 'Saving the card…' : s.button, workflow.save));
   }
 
   // --- 01 source (2c) ------------------------------------------------------------------------
 
   function sourceStep() {
     const picker = h('input', {
-      type: 'file', accept: '.gguf,.safetensors,.sft,.ckpt', hidden: true,
+      type: 'file', accept: '.gguf,.safetensors,.sft,.ckpt', hidden: true, disabled: busy(),
       onchange: () => { if (picker.files[0]) dropped(picker.files[0]); },
     });
     const zone = h('div.mi-drop', {
       tabindex: '0', role: 'button', 'aria-label': 'Drop a model file here, or choose one',
-      class: st.busy ? 'busy' : '',
+      class: busy() ? 'busy' : '', 'aria-disabled': String(busy()),
       ondragenter: (e) => { if (hasFiles(e)) { e.preventDefault(); zone.classList.add('over'); } },
       ondragover: (e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } },
       ondragleave: (e) => { if (!zone.contains(e.relatedTarget)) zone.classList.remove('over'); },
@@ -435,28 +347,28 @@ function importWizard(lib, navigate) {
     h('span.mi-drop-title', 'Drop a .gguf or .safetensors'),
     h('span.mi-drop-sub', 'Its family is read from the weights and the name.'));
     const path = h('input.seed-input.path-input', {
-      type: 'text', value: st.text, spellcheck: false, placeholder: 'or paste a path — D:\\models\\…', 'aria-label': 'A model file on this machine',
-      dataset: { key: 'mi-path' },
-      oninput: () => { st.text = path.value; st.found = []; syncNext(); },
-      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); next(); } },
+      type: 'text', value: state.sourceText, spellcheck: false, placeholder: 'or paste a path — D:\\models\\…', 'aria-label': 'A model file on this machine',
+      dataset: { key: 'mi-path' }, readOnly: busy(),
+      oninput: () => { workflow.setSourceText(path.value); syncNext(); },
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); workflow.detect(); } },
     });
-    const found = st.found.length > 1 && h('div.mi-found', { role: 'radiogroup', 'aria-label': 'Which file' },
-      st.found.map((p) => h('button.mi-found-row', {
-        type: 'button', role: 'radio', 'aria-checked': String(st.text === p), class: st.text === p ? 'on' : '',
-        onclick: () => { st.text = p; render(); },
+    const found = state.pathMatches.length > 1 && h('div.mi-found', { role: 'radiogroup', 'aria-label': 'Which file' },
+      state.pathMatches.map((p) => h('button.mi-found-row', {
+        type: 'button', role: 'radio', 'aria-checked': String(state.sourceText === p), class: state.sourceText === p ? 'on' : '',
+        disabled: busy(), onclick: () => workflow.pickPath(p),
       }, h('span.mi-radio'), h('span.mono-meta.wrap', p))));
     return h('div.mi-source',
       h('div.mi-source-here',
         h('span.mi-kicker', 'On this machine'),
         zone,
-        st.note && h('span.mi-note', { class: st.note.warn ? 'warn' : '', title: st.note.title ?? null }, st.note.text),
+        state.sourceNote && h('span.mi-note', { class: state.sourceNote.warn ? 'warn' : '', title: state.sourceNote.title ?? null }, state.sourceNote.text),
         found,
         h('div.mi-path', h('label.seed-field', icon('folder', 13), path),
-          h('button.btn.btn-secondary.mi-btn', { type: 'button', onclick: () => picker.click() }, 'Browse…'), picker)),
+          h('button.btn.btn-secondary.mi-btn', { type: 'button', disabled: busy(), onclick: () => picker.click() }, 'Browse…'), picker)),
       h('div.mi-source-hub',
         h('span.mi-kicker', 'Not downloaded yet'),
         h('span.mi-copy', 'Find it on Hugging Face. The file downloads into the new card, and the family comes from the repo.'),
-        h('button.btn.btn-secondary.mi-btn.mi-hub-btn', { type: 'button', onclick: searchHub }, icon('search', 14), 'Search Hugging Face'),
+        h('button.btn.btn-secondary.mi-btn.mi-hub-btn', { type: 'button', disabled: busy(), onclick: searchHub }, icon('search', 14), 'Search Hugging Face'),
         h('span.spacer'),
         h('span.mi-small', 'Opens the same browser as the Engines screen.')));
   }
@@ -464,115 +376,27 @@ function importWizard(lib, navigate) {
   /** The Next button follows the path field without rebuilding it while typing. */
   function syncNext() {
     const go = box.querySelector('.mi-go');
-    if (go) go.disabled = !st.text.trim() || st.busy;
+    if (go) go.disabled = !state.sourceText.trim() || busy();
   }
 
   async function dropped(file) {
-    if (!MODEL_FILE.test(file.name)) {
-      st.note = { warn: true, text: `${file.name} isn't a model file: drop a .gguf or .safetensors.` };
-      render();
-      return;
-    }
-    // A browser tells a dropped file's name and size, not its folder: the server finds it.
-    st.busy = true;
-    st.found = [];
-    st.note = { text: `Looking for ${file.name} on this machine…` };
-    render();
-    let res = null;
-    try {
-      res = await api.locateModel({ name: file.name, size_bytes: file.size });
-    } catch (err) {
-      st.note = { warn: true, text: err.message };
-    }
-    st.busy = false;
-    if (res?.paths.length === 1) {
-      st.text = res.paths[0];
-      st.note = null;
-      st.source = { kind: 'path', path: res.paths[0], name: file.name, size_bytes: file.size, text: res.paths[0] };
-      next();
-      return;
-    }
-    if (res) {
-      st.found = res.paths;
-      if (res.paths.length) st.text = res.paths[0];
-      st.note = res.paths.length
-        ? { text: `${res.paths.length} files here are called ${file.name}. Pick one, then Next.` }
-        : {
-          warn: true,
-          text: `${file.name} isn't in the model folders here. Paste its full path below.`,
-          title: `Looked in:\n${res.searched.join('\n')}`,
-        };
-    }
-    render();
-    if (!res?.paths.length) box.querySelector('[data-key="mi-path"]')?.focus();
+    if (await workflow.locate(file)) box.querySelector('[data-key="mi-path"]')?.focus();
   }
 
   function searchHub() {
-    hubDialog({ name: 'new-model', label: 'New model', type: 'sdcpp' }, {
-      onPick: (p) => {
-        if (p.local) {
-          st.text = p.local;
-          st.source = { kind: 'path', path: p.local, name: fileName(p.local), size_bytes: p.size_bytes, text: p.local };
-        } else {
-          st.text = p.ref;
-          st.source = { kind: 'ref', ref: p.ref, name: p.name, repo: p.repo, sha: p.sha, variant: p.variant, size_bytes: p.size_bytes, text: p.ref };
-        }
-        next();
-      },
-    });
-  }
-
-  async function fromFamily() {
-    try {
-      await ready;
-    } catch {
-      return;
-    }
-    st.source = null;
-    st.detected = null;
-    st.text = '';
-    st.browse = true;
-    st.step = 2;
-    render();
-  }
-
-  const isRef = (value) => looksLikeRef(value)
-    || (/^[\w.-]+\/[\w.-]+(\/.*)?$/.test(value) && !/^[A-Za-z]:/.test(value) && !value.startsWith('/'));
-
-  async function next() {
-    const value = st.text.trim();
-    if (!value || st.busy) return;
-    const ref = isRef(value);
-    if (st.source?.text !== value) {
-      st.source = ref ? { kind: 'ref', ref: value, name: sourceLabel(value), text: value }
-        : { kind: 'path', path: value, name: fileName(value), text: value };
-    }
-    st.busy = true;
-    render();
-    try {
-      [st.detected] = await Promise.all([api.detectModel(ref ? { ref: value } : { path: value }), ready]);
-      const best = st.detected.guesses[0];
-      st.family = best && best.score >= 0.5 ? best.family : '';
-      st.browse = !st.detected.guesses.length;
-      if (!st.named) st.name = st.detected.name ?? '';
-      st.step = 2;
-    } catch (err) {
-      toast(err.message, { error: true });
-    }
-    st.busy = false;
-    render();
+    hubDialog({ name: 'new-model', label: 'New model', type: 'sdcpp' }, { onPick: workflow.pickHub });
   }
 
   // --- 02 family (1g) ------------------------------------------------------------------------
 
   function familyStep() {
-    const guesses = (st.detected?.guesses ?? []).slice(0, 4);
+    const guesses = (state.detection?.guesses ?? []).slice(0, 4);
     const rows = guesses.map((g, i) => {
-      const on = st.family === g.family;
-      const group = famById.get(g.family)?.group;
+      const on = state.family === g.family;
+      const group = famInfo(g.family)?.group;
       return h('button.mi-guess', {
         type: 'button', role: 'radio', 'aria-checked': String(on), class: [on && 'on', i === 0 && 'best'].filter(Boolean).join(' '),
-        onclick: () => { st.family = g.family; if (!st.named) st.name = st.detected?.name ?? ''; render(); },
+        disabled: busy(), onclick: () => workflow.setFamily(g.family),
       },
       h('span.mi-radio'),
       h('span.mi-guess-text',
@@ -581,96 +405,27 @@ function importWizard(lib, navigate) {
       h('span.mi-conf', h('b', pct(g.score)), h('span.mi-bar', h('i', { style: { width: pct(g.score) } }))));
     });
     const pick = h('select.seed-input', {
-      'aria-label': 'Family', dataset: { key: 'mi-family' },
-      onchange: () => { st.family = pick.value; render(); },
-    }, h('option', { value: '' }, 'Pick a family…'), familyOptions(families, st.family));
+      'aria-label': 'Family', dataset: { key: 'mi-family' }, disabled: busy(),
+      onchange: () => workflow.setFamily(pick.value),
+    }, h('option', { value: '' }, 'Pick a family…'), familyOptions(state.families, state.family));
     return h('div.mi-family',
       guesses.length
         ? h('div.mi-guesses', { role: 'radiogroup', 'aria-label': 'Family' }, rows)
-        : h('span.mi-copy', st.source ? 'Nothing about it says which family it is: pick one.'
+        : h('span.mi-copy', state.source ? 'Nothing about it says which family it is: pick one.'
           : 'Pick its family: it says which files the card needs, and how to drive it.'),
-      guesses.length > 0 && !st.browse && h('button.link-btn.mi-more', { type: 'button', onclick: () => { st.browse = true; render(); } },
+      guesses.length > 0 && !state.showAllFamilies && h('button.link-btn.mi-more', { type: 'button', disabled: busy(), onclick: workflow.browseFamilies },
         'None of these — browse all families'),
-      st.browse && h('label.seed-field.mi-all', pick));
-  }
-
-  async function goFiles() {
-    if (!st.family || st.busy) return;
-    st.busy = true;
-    render();
-    try {
-      if (st.fam?.id !== st.family) {
-        st.fam = await api.modelFamily(st.family);
-        st.choices = {};
-      }
-    } catch (err) {
-      toast(err.message, { error: true });
-      st.busy = false;
-      render();
-      return;
-    }
-    plan();
-    st.step = 3;
-    st.busy = false;
-    render();
-    sizes();
-  }
-
-  // --- 03 files (2b) -------------------------------------------------------------------------
-
-  /** The family's units, each with a first choice: matched on disk, to download, or none. */
-  function plan() {
-    const fam = st.fam;
-    const slots = fam.slots.map((s) => ({ slot: s.id, flag: s.flag, what: s.what, label: s.label, required: s.required, sources: s.sources }));
-    st.main = slots.find((s) => MAIN_SLOTS.includes(s.slot))?.slot ?? 'diffusion_model';
-    const units = needUnits(slots, fam.required_any ?? [], st.main);
-    units.sort((a, b) => order(a) - order(b));
-    const keep = st.choices;
-    st.units = units;
-    st.choices = {};
-    for (const u of units) {
-      const old = keep[unitKey(u)];
-      st.choices[unitKey(u)] = old && !old.mine ? old : firstChoice(u);
-    }
-    st.sel = unitKey(units.find(isGap) ?? units[0]);
-  }
-
-  const order = (u) => (MAIN_SLOTS.includes(u[0].slot) ? 1 : isDecoder(u[0].slot) ? 2 : 0);
-
-  function firstChoice(u) {
-    const slot = unitKey(u);
-    if (slot === st.main && st.source) {
-      return st.source.kind === 'path'
-        ? { kind: 'file', slot, path: st.source.path, mine: true }
-        : { kind: 'hub', slot, ref: st.source.ref, mine: true,
-          pick: st.source.variant ? { repo: st.source.repo, sha: st.source.sha, variant: st.source.variant, size_bytes: st.source.size_bytes } : null };
-    }
-    const found = disk(u);
-    if (found[0]) return { kind: 'file', slot: found[0].slot, path: found[0].path, auto: found[0].same };
-    const withSource = u.find((c) => c.sources.length);
-    return withSource ? { kind: 'hub', slot: withSource.slot, ref: withSource.sources[0] } : { kind: 'none', slot };
-  }
-
-  /** Sizes of what each source downloads, and whether it is in the Hugging Face cache. */
-  function sizes() {
-    const refs = st.units.flatMap((u) => u.flatMap((c) => c.sources.slice(0, 3)));
-    if (st.source?.kind === 'ref' && !st.source.variant) refs.push(st.source.ref);
-    for (const ref of refs) {
-      if (st.hub.has(ref)) continue;
-      st.hub.set(ref, null);
-      hubPick(ref).then((info) => { st.hub.set(ref, info ?? false); }, () => { st.hub.set(ref, false); })
-        .finally(() => { if (st.step === 3) render(); });
-    }
+      state.showAllFamilies && h('label.seed-field.mi-all', pick));
   }
 
   function options(u) {
     const slot = unitKey(u);
     const out = [];
-    if (slot === st.main && st.source) {
+    if (slot === state.mainSlot && state.source) {
       const c = firstChoice(u);
       const info = hubInfo(c);
-      out.push({ choice: c, title: st.source.kind === 'path' ? `This file · ${st.source.name}` : `Download ${st.source.name}`,
-        sub: st.source.kind === 'path' ? st.source.path : refParts(st.source.ref).repo, size: st.source.size_bytes ?? info?.size_bytes });
+      out.push({ choice: c, title: state.source.kind === 'path' ? `This file · ${state.source.name}` : `Download ${state.source.name}`,
+        sub: state.source.kind === 'path' ? state.source.path : refParts(state.source.ref).repo, size: state.source.size_bytes ?? info?.size_bytes });
     }
     const norm = (p) => p.replace(/\\/g, '/').toLowerCase();
     const listed = new Set();
@@ -681,7 +436,7 @@ function importWizard(lib, navigate) {
     }
     for (const c of u) {
       for (const ref of c.sources.slice(0, 3)) {
-        const info = st.hub.get(ref);
+        const info = state.hubPicks.get(ref);
         if (info?.local && listed.has(norm(info.local))) continue; // a card already uses that copy
         if (info?.local) {
           out.push({ choice: { kind: 'file', slot: c.slot, path: info.local }, title: `Use ${info.name}`,
@@ -698,11 +453,6 @@ function importWizard(lib, navigate) {
 
   const sameChoice = (a, b) => a.kind === b.kind && a.slot === b.slot && (a.path ?? a.ref ?? null) === (b.path ?? b.ref ?? null);
 
-  function choose(u, choice) {
-    st.choices[unitKey(u)] = { ...choice, picked: true };
-    render();
-  }
-
   async function choosePath(u) {
     const value = (await dialog({
       title: `${cap(u[0].what)} file`, body: 'A path on this machine.',
@@ -712,9 +462,9 @@ function importWizard(lib, navigate) {
   }
 
   function filesStep() {
-    const total = st.units.length;
-    const gaps = st.units.filter(isGap).length;
-    const later = st.units.filter((u) => !isGap(u) && st.choices[unitKey(u)].kind === 'none').length;
+    const total = state.units.length;
+    const gaps = state.units.filter(isGap).length;
+    const later = state.units.filter((u) => !isGap(u) && state.choices[unitKey(u)].kind === 'none').length;
     const matched = total - gaps - later;
     const word = (n) => WORDS[n] ?? String(n);
     const lede = [`${famName()} loads ${word(total)} ${total === 1 ? 'file' : 'files'}.`,
@@ -722,7 +472,7 @@ function importWizard(lib, navigate) {
         : gaps ? ` Pick ${gaps === 1 ? 'it' : 'each'} below.`
           : later ? ` ${cap(word(matched))} ${matched === 1 ? 'is' : 'are'} set; ${later === 1 ? 'one waits' : `${word(later)} wait`} for the card.`
             : ' Each is matched: check them, or make the card.'].join('');
-    const u = st.units.find((x) => unitKey(x) === st.sel) ?? st.units[0];
+    const u = state.units.find((x) => unitKey(x) === state.selectedUnit) ?? state.units[0];
     return h('div.mi-files',
       h('span.mi-copy.muted', lede),
       pipeline(),
@@ -730,19 +480,19 @@ function importWizard(lib, navigate) {
   }
 
   function choiceList(u) {
-    const current = st.choices[unitKey(u)];
+    const current = state.choices[unitKey(u)];
     const c = u.find((x) => x.slot === current.slot) ?? u[0];
     const opts = options(u);
     const rows = opts.map((o, i) => {
       const on = sameChoice(o.choice, current);
       return h('button.mi-choice', {
         type: 'button', role: 'radio', 'aria-checked': String(on), class: on ? 'on' : '',
-        onclick: () => choose(u, o.choice),
+        disabled: busy(), onclick: () => choose(u, o.choice),
       },
       h('span.mi-radio'),
       h('span.mi-choice-text', h('b', { title: o.path ?? null }, o.title), h('span', o.sub)),
       h('span.mi-choice-size', o.asking ? '…' : bytes(o.size)),
-      i === 0 && unitKey(u) !== st.main && o.choice.kind === 'file' ? h('span.tag.tag-accent.mi-best', 'BEST') : h('span'));
+      i === 0 && unitKey(u) !== state.mainSlot && o.choice.kind === 'file' ? h('span.tag.tag-accent.mi-best', 'BEST') : h('span'));
     });
     const none = { kind: 'none', slot: unitKey(u) };
     const isNone = current.kind === 'none';
@@ -750,19 +500,19 @@ function importWizard(lib, navigate) {
       h('div.mi-choices-head', h('b', u.length > 1 ? u.map((x) => slotName(x).heading).join(' or ') : cap(c.what)),
         h('span.mono-meta', u.map((x) => x.flag).join(' · '))),
       h('div.mi-choice-list', { role: 'radiogroup', 'aria-label': cap(c.what) }, rows,
-        h('button.mi-choice.quiet', { type: 'button', onclick: () => choosePath(u) },
+        h('button.mi-choice.quiet', { type: 'button', disabled: busy(), onclick: () => choosePath(u) },
           h('span.mi-radio.square'), h('span.mi-choice-text', h('b', 'Another file on this machine…'), h('span', 'A path')), h('span'), h('span'))),
-      unitKey(u) !== st.main || !st.source
-        ? h('button.link-btn.mi-later', { type: 'button', class: isNone ? 'on' : '', 'aria-pressed': String(isNone), onclick: () => choose(u, none) },
+      unitKey(u) !== state.mainSlot || !state.source
+        ? h('button.link-btn.mi-later', { type: 'button', disabled: busy(), class: isNone ? 'on' : '', 'aria-pressed': String(isNone), onclick: () => choose(u, none) },
           isNone ? 'Left empty: pick it later from the card.' : 'Or leave it empty and pick later from the card.')
         : null);
   }
 
   /** The family drawn as its pipeline: prompt → encoders → model → decoder → image. */
   function pipeline() {
-    const enc = st.units.filter((u) => order(u) === 0);
-    const main = st.units.find((u) => order(u) === 1);
-    const dec = st.units.filter((u) => order(u) === 2);
+    const enc = state.units.filter((u) => unitOrder(u) === 0);
+    const main = state.units.find((u) => unitOrder(u) === 1);
+    const dec = state.units.filter((u) => unitOrder(u) === 2);
     const W = { prompt: 64, enc: 140, main: 164, dec: 110, img: 86 };
     const GAP = 32;
     const stack = (n, bh) => n * bh + Math.max(0, n - 1) * (n > 2 ? 20 : 40);
@@ -784,7 +534,7 @@ function importWizard(lib, navigate) {
     const mainGap = main && isGap(main);
     enc.forEach((u, i) => {
       const y = encTops[i] + 35;
-      const gap = isGap(u) || st.choices[unitKey(u)].kind === 'none';
+      const gap = isGap(u) || state.choices[unitKey(u)].kind === 'none';
       line(`M${W.prompt} ${cy} H${xPrompt + W.prompt + GAP / 2} V${y} H${xEnc}`, gap);
       line(`M${xEnc + W.enc} ${y} H${xEnc + W.enc + GAP / 2} V${cy} H${xMain}`, gap);
       blocks.push(block(u, xEnc, encTops[i], W.enc, 70));
@@ -794,7 +544,7 @@ function importWizard(lib, navigate) {
     const decTops = tops(dec.length, 70);
     dec.forEach((u, i) => {
       const y = decTops[i] + 35;
-      const gap = isGap(u) || st.choices[unitKey(u)].kind === 'none';
+      const gap = isGap(u) || state.choices[unitKey(u)].kind === 'none';
       line(`M${xMain + W.main} ${cy} H${xMain + W.main + GAP / 2} V${y} H${xDec}`, gap || mainGap);
       line(`M${xDec + W.dec} ${y} H${xDec + W.dec + GAP / 2} V${cy} H${xImg}`, gap);
       blocks.push(block(u, xDec, decTops[i], W.dec, 70));
@@ -802,8 +552,8 @@ function importWizard(lib, navigate) {
     if (!dec.length) line(`M${xMain + W.main} ${cy} H${xImg}`, mainGap);
     const svg = h('span.mi-pipe-lines');
     svg.innerHTML = `<svg width="${width}" height="${H}" fill="none" stroke-width="1.5" aria-hidden="true">${paths.join('')}</svg>`;
-    const fw = st.fam.defaults?.width;
-    const fh = st.fam.defaults?.height;
+    const fw = state.familyDetails.defaults?.width;
+    const fh = state.familyDetails.defaults?.height;
     const size = fw && fh ? (fw === fh ? `${fw}²` : `${fw}×${fh}`) : '';
     return h('div.mi-pipe.blueprint', corners(),
       h('div.mi-pipe-scroll',
@@ -817,7 +567,7 @@ function importWizard(lib, navigate) {
 
   function block(u, left, top, width, height, isMain = false) {
     const k = unitKey(u);
-    const ch = st.choices[k];
+    const ch = state.choices[k];
     const c = u.find((x) => x.slot === ch.slot) ?? u[0];
     const nm = slotName(c, famName());
     const gap = isGap(u);
@@ -836,7 +586,7 @@ function importWizard(lib, navigate) {
     } else if (ch.mine) {
       const info = hubInfo(ch);
       kicker = ch.kind === 'hub' ? '↓ Downloads' : '✓ This file';
-      sub = [st.source.name.match(/(Q\d[\w_]*|BF16|F16|FP8|FP16|fp8\w*|bf16)/i)?.[0], bytes(st.source.size_bytes ?? info?.size_bytes)].filter(Boolean).join(' · ') || st.source.name;
+      sub = [state.source.name.match(/(Q\d[\w_]*|BF16|F16|FP8|FP16|fp8\w*|bf16)/i)?.[0], bytes(state.source.size_bytes ?? info?.size_bytes)].filter(Boolean).join(' · ') || state.source.name;
     } else if (ch.kind === 'hub') {
       const info = hubInfo(ch);
       kicker = '↓ Download';
@@ -847,10 +597,10 @@ function importWizard(lib, navigate) {
       sub = f ? `from ${f.names[0]}` : fileName(ch.path);
     }
     return h('button.mi-node.mi-block', {
-      type: 'button', class: [cls, isMain && 'main', st.sel === k && 'sel'].filter(Boolean).join(' '),
+      type: 'button', class: [cls, isMain && 'main', state.selectedUnit === k && 'sel'].filter(Boolean).join(' '),
       style: { left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` },
-      'aria-pressed': String(st.sel === k), title: `${nm.heading} · ${c.flag}`,
-      onclick: () => { st.sel = k; render(); },
+      'aria-pressed': String(state.selectedUnit === k), title: `${nm.heading} · ${c.flag}`,
+      disabled: busy(), onclick: () => workflow.selectUnit(u),
     },
     h('span.mi-node-kicker', kicker),
     h('b', isMain ? famName() : nm.short),
@@ -858,10 +608,10 @@ function importWizard(lib, navigate) {
   }
 
   function summary() {
-    const chosen = st.units.map((u) => st.choices[unitKey(u)]);
+    const chosen = state.units.map((u) => state.choices[unitKey(u)]);
     const downloads = chosen.filter((c) => c.kind === 'hub');
-    const empty = st.units.filter((u) => st.choices[unitKey(u)].kind === 'none');
-    const sized = downloads.map((c) => (c.mine ? st.source.size_bytes ?? hubInfo(c)?.size_bytes : hubInfo(c)?.size_bytes));
+    const empty = state.units.filter((u) => state.choices[unitKey(u)].kind === 'none');
+    const sized = downloads.map((c) => (c.mine ? state.source.size_bytes ?? hubInfo(c)?.size_bytes : hubInfo(c)?.size_bytes));
     const known = sized.every((n) => n != null);
     const total = sized.reduce((n, s) => n + (s ?? 0), 0);
     const parts = [];
@@ -874,67 +624,25 @@ function importWizard(lib, navigate) {
     };
   }
 
-  async function create() {
-    if (st.busy) return;
-    st.busy = true;
-    render();
-    const components = {};
-    for (const u of st.units) {
-      const ch = st.choices[unitKey(u)];
-      if (ch.kind === 'file' && !ch.mine) components[ch.slot] = ch.path;
-    }
-    const body = { family: st.family, name: st.name.trim() || null, components };
-    if (st.source?.kind === 'path') body.path = st.source.path;
-    else if (st.source?.kind === 'ref') body.ref = st.source.ref;
-    let card;
-    try {
-      card = await api.createModel(body);
-    } catch (err) {
-      toast(err.message, { error: true });
-      st.busy = false;
-      render();
-      return;
-    }
-    // Downloads go straight into the new card's slots; one that can't be matched opens the Hub.
-    const failed = [];
-    let started = 0;
-    for (const u of st.units) {
-      const ch = st.choices[unitKey(u)];
-      if (ch.kind !== 'hub') continue;
-      try {
-        const known = hubInfo(ch);
-        const pick = known?.variant && known.repo ? known : await hubPick(ch.ref, { model: card.id, slot: ch.slot });
-        if (!pick) throw new Error('nothing in it fits');
-        if (pick.local) await api.updateModel(card.id, { components: { [ch.slot]: pick.local } });
-        else await api.hubDownload({ repo: pick.repo, revision: pick.sha ?? undefined, variant: pick.variant, model: card.id, key: ch.slot });
-        started += pick.local ? 0 : 1;
-      } catch {
-        failed.push(ch);
-      }
-    }
-    loadModels();
-    box.close();
-    navigate(`#/models/${card.id}`);
-    if (failed.length) {
-      hubDialog(modelTarget(card, failed[0].slot), { ref: failed[0].ref, onChange: () => loadModels() });
-    } else {
-      toast(started ? `Made ${card.name} · downloading ${plural(started, 'file')}` : `Made ${card.name}`);
-    }
-  }
 }
 
 // --- one card (2a) -----------------------------------------------------------------------------
 
 export function modelScreen({ id, navigate }) {
+  const destination = `model:${id}.`;
+  const editor = createCardEditor();
   let d = null;
   let fam = null; // its family in full: slots, groups, defaults
   let lib = null;
   let error = null;
   let gone = false;
-  let downloads = [];
-  let poll = null;
+  let downloads = downloadJobs().filter((job) => downloadAssignedTo(job, destination));
+  let loadVersion = 0;
+  const { bindDraft, redraw } = bindCardDrafts(editor, {
+    isActive: () => !gone, write: (body) => api.updateModel(id, body), finishSave,
+  });
   const opened = new Set(); // folded sections that are open
-  let editing = null; // the preset cell being typed in: {name, key, draft}
+  let editing = null; // the preset cell being typed in: {name, key}
   const hubs = new Map(); // `${slot}|${ref}` -> what the ref downloads into this card (null: asking)
 
   const status = statusLine();
@@ -949,59 +657,48 @@ export function modelScreen({ id, navigate }) {
   const el = h('div.screen.lora.model', header, strip.el, main);
 
   async function load() {
+    const version = ++loadVersion;
     try {
-      [d, lib] = await Promise.all([api.model(id), loadModels()]);
+      const [, library] = await Promise.all([editor.run(() => api.model(id)), loadModels()]);
+      if (gone || version !== loadVersion) return;
+      d = editor.card;
+      lib = library;
       await loadFamily();
+      if (gone || version !== loadVersion) return;
       error = null;
     } catch (err) {
+      if (gone || version !== loadVersion) return;
       error = err.message;
     }
-    await followDownloads();
-    if (!gone) render();
+    render();
   }
 
   async function loadFamily() {
-    if (!d?.family) {
+    const familyId = d?.family;
+    if (!familyId) {
       fam = null;
       return;
     }
-    if (fam?.id === d.family) return;
-    try {
-      fam = await api.modelFamily(d.family);
-    } catch {
-      fam = null;
+    if (fam?.id === familyId) return;
+    const family = await api.modelFamily(familyId).catch(() => null);
+    if (editor.card?.family === familyId) fam = family;
+  }
+
+  function updateDownloads(changes) {
+    const mine = changes.filter(({ job, previous }) =>
+      downloadAssignedTo(job ?? previous, destination));
+    if (!mine.length) return;
+    downloads = downloadJobs().filter((job) => downloadAssignedTo(job, destination));
+    if (mine.some(({ job, previous }) => job?.state === 'succeeded' || (!job && isActiveDownload(previous)))) {
+      void load();
+    } else if (d) {
+      if (mine.every(isDownloadProgress)) paintJobs();
+      else render();
     }
   }
 
-  const active = (j) => ['queued', 'running'].includes(j.state);
-
-  /** Downloads into this card's slots: shown in their rows, and the card reloads when done. */
-  async function followDownloads() {
-    try {
-      const mine = (await api.hubDownloads()).filter((j) => j.assign.some((a) => a.startsWith(`model:${id}.`)));
-      const finished = downloads.some((j) => active(j) && !mine.some((m) => m.id === j.id && active(m)));
-      const appeared = mine.some((m) => active(m) && !downloads.some((j) => j.id === m.id));
-      downloads = mine;
-      clearTimeout(poll);
-      if (mine.some(active) && !gone) {
-        poll = setTimeout(async () => {
-          const changed = await followDownloads();
-          if (gone) return;
-          if (changed) render();
-          else paintJobs();
-        }, 2000);
-      }
-      if (finished) {
-        d = await api.model(id);
-        lib = await loadModels();
-      }
-      return finished || appeared;
-    } catch {
-      return false; // Hugging Face is off here: nothing to follow.
-    }
-  }
-
-  const jobFor = (slots) => downloads.find((j) => active(j) && slots.some((s) => j.assign.includes(`model:${id}.${s}`)));
+  const assignedTo = (job, slots) => slots.some((slot) => job.assign.includes(destination + slot));
+  const jobFor = (slots) => downloads.find((job) => isActiveDownload(job) && assignedTo(job, slots));
 
   /** Progress only, so a field being typed in isn't rebuilt every two seconds. */
   function paintJobs() {
@@ -1011,23 +708,33 @@ export function modelScreen({ id, navigate }) {
     }
   }
 
-  async function save(call, word = null) {
+  async function finishSave(request, { word = null, retry = null } = {}) {
     try {
-      d = await call();
-      if (word) toast(word);
-      await loadFamily();
-      lib = await loadModels();
+      await request;
+      if (!gone) {
+        d = editor.card;
+        if (word) toast(word);
+      }
+      const [library] = await Promise.all([loadModels(), gone ? null : loadFamily()]);
+      lib = library;
       loadBackends();
     } catch (err) {
-      toast(err.message, { error: true });
+      if (!gone) {
+        const action = retry?.available() ? { label: 'Retry', onclick: retry.run } : null;
+        toast(err.message, { error: true, action });
+      }
     }
-    if (!gone) render();
+    if (!gone) {
+      d = editor.card;
+      render();
+    }
   }
-  const patch = (body, word = null) => save(() => api.updateModel(id, body), word);
+  const save = (call, word = null) => finishSave(editor.run(call), { word });
+  const patch = (body, word = null) => save((card) => api.updateModel(id, typeof body === 'function' ? body(card) : body), word);
   const setDefaults = (values, word = null) => patch({ defaults: values }, word);
 
   function render() {
-    keepFocus(main, () => {
+    redraw(() => keepFocus(main, () => {
       clear(main);
       if (!d) {
         main.append(h('div.notice', error ?? 'Loading…'),
@@ -1037,7 +744,7 @@ export function modelScreen({ id, navigate }) {
       meta.textContent = d.main_file ?? 'no model file yet';
       append(main, [hero(), h('div.mc-body', rail(), h('div.mc-sections',
         filesSection(), samplingSection(), presetsSection(), moreSection()))]);
-    });
+    }));
     track();
   }
 
@@ -1071,27 +778,24 @@ export function modelScreen({ id, navigate }) {
         patch({ components: { [slot]: pick.local } }, 'Set from the Hugging Face cache');
         return;
       }
-      await api.hubDownload({ repo: pick.repo, revision: pick.sha ?? undefined, variant: pick.variant, model: id, key: slot });
+      await startHubDownload({ repo: pick.repo, revision: pick.sha ?? undefined, variant: pick.variant, model: id, key: slot });
       toast(`Downloading ${pick.name}`);
-      await followDownloads();
-      if (!gone) render();
     } catch {
       hub(slot, ref);
     }
   }
 
   function hero() {
-    const famPick = h('select.mc-family', {
+    const famPick = bindDraft(h('select.mc-family', {
       'aria-label': 'Family', title: 'Its family: the sd-server recipe it runs with', dataset: { key: 'family' },
-      onchange: () => patch({ family: famPick.value || null }, 'Family changed'),
-    }, h('option', { value: '' }, 'No family yet'), familyOptions(lib?.families ?? [], d.family));
+    }, h('option', { value: '' }, 'No family yet'), familyOptions(lib?.families ?? [], d.family)),
+    d.family, (value) => ({ family: value || null }), { event: 'change', word: 'Family changed' });
     const caps = [d.group && `${d.group} family`, ...d.capabilities.map((c) => CAPS[c] ?? c)].filter(Boolean).join(' · ');
     const best = d.detected[0];
     const other = best && best.family !== d.family && best.score >= 0.5;
-    const name = h('input.mc-name', {
-      value: d.name, 'aria-label': 'Name', spellcheck: false, dataset: { key: 'name' },
-      onchange: () => name.value.trim() && patch({ name: name.value }), onkeydown: enter,
-    });
+    const name = bindDraft(h('input.mc-name', {
+      'aria-label': 'Name', spellcheck: false, dataset: { key: 'name' }, onkeydown: enter,
+    }), d.name, (value) => value.trim() ? { name: value } : null);
     const engines = d.engines.map((u) => [h('b', u.engine), u.role === 'edit' ? ' for edits' : '',
       ` (${u.loaded ? 'loaded' : u.running ? 'running' : 'stopped'})`,
       u.needs_restart ? h('span.accent', ' · restart to load the changes') : null]);
@@ -1108,7 +812,7 @@ export function modelScreen({ id, navigate }) {
         h('div.mc-name-row', name,
           h('button.icon-btn.mc-pin', {
             type: 'button', class: d.pinned ? 'on' : '', title: d.pinned ? 'Pinned: unpin' : 'Pin', 'aria-pressed': String(d.pinned),
-            onclick: () => patch({ pinned: !d.pinned }),
+            onclick: () => patch((card) => ({ pinned: !card.pinned })),
           }, icon('pin', 18))),
         h('span.mc-facts', facts.flatMap((f, i) => (i ? [' · ', f] : [f]))),
         d.warnings?.length ? h('span.mc-facts.accent', d.warnings.join(' · ')) : null,
@@ -1353,6 +1057,8 @@ export function modelScreen({ id, navigate }) {
     const info = ref ? hubFor(withRef.slot, ref) : null;
     const slots = u.map((x) => x.slot);
     const job = jobFor(slots);
+    const lastJob = downloads.find((entry) => assignedTo(entry, slots));
+    const failure = !job && downloadFailure(lastJob);
     const opts = [];
     if (found[0]) {
       const f = found[0];
@@ -1398,11 +1104,12 @@ export function modelScreen({ id, navigate }) {
         h('span.mc-slot', h('b', u.length > 1 ? u.map((x) => slotName(x).heading).join(' or ') : nm.heading),
           h('span.mc-flag', `${u.map((x) => x.flag).join(' / ')} · required`)),
         h('span.mc-fix-text', last ? 'Not set. Pick one of these — the card is ready right after.' : 'Not set. Pick one of these.')),
+      failure && h('span.mi-note.warn', failure),
       h('div.mc-opts', { style: { gridTemplateColumns: opts.map((_, i) => (i === 0 && found[0] ? '1.25fr' : '1fr')).join(' ') } }, opts));
   }
 
   function hub(slot, ref) {
-    hubDialog(modelTarget(d, slot), { ref, onChange: async () => { await followDownloads(); d = await api.model(id); lib = await loadModels(); if (!gone) render(); } });
+    hubDialog(modelTarget(d, slot), { ref, onChange: () => { if (!gone) void load(); } });
   }
 
   // --- 02 sampling -----------------------------------------------------------------------
@@ -1414,18 +1121,16 @@ export function modelScreen({ id, navigate }) {
   const hasImgCfg = () => (fam?.features ?? []).includes('img_cfg') || d.defaults.img_cfg_scale != null;
   const takesRefs = () => (fam?.features ?? []).includes('ref_images');
 
-  function numInput(key, value, { step = 1, integer = true, min = null, label, className = 'mc-num', onset = null } = {}) {
-    const input = h(`input.${className}`, {
-      type: 'number', step, min, value: value ?? '', placeholder: 'engine', 'aria-label': label, dataset: { key: `d-${key}` },
-      onchange: () => {
-        const raw = input.value.trim();
-        const v = integer ? Number.parseInt(raw, 10) : Number(raw);
-        const next = raw === '' ? null : Number.isFinite(v) ? v : value ?? null;
-        (onset ?? ((x) => setDefaults({ [key]: x })))(next);
-      },
+  function numInput(key, value, { step = 1, integer = true, min = null, label, className = 'mc-num', allowEmpty = true } = {}) {
+    return bindDraft(h(`input.${className}`, {
+      type: 'number', step, min, placeholder: 'engine', 'aria-label': label, dataset: { key: `d-${key}` },
       onkeydown: enter,
+    }), value, (text) => {
+      const raw = text.trim();
+      const v = integer ? Number.parseInt(raw, 10) : Number(raw);
+      const next = raw === '' ? null : Number.isFinite(v) ? v : value ?? null;
+      return !allowEmpty && !next ? null : { defaults: { [key]: next } };
     });
-    return input;
   }
 
   /** "Family default", or what the family has, clickable to go back to it. */
@@ -1457,57 +1162,55 @@ export function modelScreen({ id, navigate }) {
       }, h('i', { style: { width: `${Math.round((20 * a) / big)}px`, height: `${Math.round((20 * b) / big)}px` } }));
     });
     const steps = df.steps ?? famDefault('steps');
-    const stepBy = (n) => setDefaults({ steps: Math.max(1, (steps ?? 20) + n) });
+    const stepBy = (n) => patch((card) => ({
+      defaults: { steps: Math.max(1, (card.defaults.steps ?? steps ?? 20) + n) },
+    }));
     const cfg = df.cfg_scale ?? famDefault('cfg_scale');
     const noCfg = cfg != null && cfg <= 1;
     const guidance = df.guidance ?? famDefault('guidance') ?? 3.5;
-    const range = h('input.mc-range', {
-      type: 'range', min: 0, max: 10, step: 0.1, value: guidance, 'aria-label': 'Guidance', dataset: { key: 'd-guidance-range' },
+    const range = bindDraft(h('input.mc-range', {
+      type: 'range', min: 0, max: 10, step: 0.1, 'aria-label': 'Guidance', dataset: { key: 'd-guidance-range' },
       oninput: () => { range.style.setProperty('--at', `${(range.value / 10) * 100}%`); gnum.value = range.value; },
-      onchange: () => setDefaults({ guidance: Number(range.value) }),
-    });
-    range.style.setProperty('--at', `${(guidance / 10) * 100}%`);
+    }), guidance, (value) => ({ defaults: { guidance: Number(value) } }), { event: 'change' });
+    range.style.setProperty('--at', `${(range.value / 10) * 100}%`);
     const gnum = numInput('guidance', df.guidance ?? famDefault('guidance'), { step: 0.1, integer: false, label: 'Guidance' });
     const select = (key, options, label) => {
       const value = df[key] ?? '';
       const list = value && !options.includes(value) ? [value, ...options] : options;
-      const s = h('select.mc-select', {
-        'aria-label': label, dataset: { key: `d-${key}` }, onchange: () => setDefaults({ [key]: s.value || null }),
-      }, h('option', { value: '' }, 'engine default'), list.map((o) => h('option', { value: o, selected: o === value }, o)));
-      return s;
+      return bindDraft(h('select.mc-select', {
+        'aria-label': label, dataset: { key: `d-${key}` },
+      }, h('option', { value: '' }, 'engine default'), list.map((o) => h('option', { value: o }, o))),
+      value, (selected) => ({ defaults: { [key]: selected || null } }), { event: 'change' });
     };
     const row = (label, control, keys) => h('div.mc-srow', h('span.mc-slabel', label), h('div.mc-scontrol', control), versus(keys));
     const advanced = ['flow_shift', 'clip_skip', 'sigmas', 'negative_prompt', ...(takesRefs() ? ['ref_image_args'] : [])];
     const editedAdv = fam ? advanced.filter((k) => !same(k === 'negative_prompt' ? df[k] || null : df[k], k === 'negative_prompt' ? famDefault(k) || null : famDefault(k))) : [];
-    const sigmas = h('input.seed-input.text', {
-      value: Array.isArray(df.sigmas) ? df.sigmas.join(', ') : df.sigmas ?? '', placeholder: 'none · a list, or a preset name', spellcheck: false,
+    const sigmas = bindDraft(h('input.seed-input.text', {
+      placeholder: 'none · a list, or a preset name', spellcheck: false,
       'aria-label': 'Sigmas', dataset: { key: 'd-sigmas' },
-      onchange: () => {
-        const text = sigmas.value.trim();
-        const list = text.split(/[\s,]+/).filter(Boolean).map(Number);
-        setDefaults({ sigmas: !text ? null : list.every(Number.isFinite) ? list : text });
-      },
       onkeydown: enter,
+    }), Array.isArray(df.sigmas) ? df.sigmas.join(', ') : df.sigmas, (value) => {
+      const text = value.trim();
+      const list = text.split(/[\s,]+/).filter(Boolean).map(Number);
+      return { defaults: { sigmas: !text ? null : list.every(Number.isFinite) ? list : text } };
     });
-    const negative = h('textarea.edit-text.model-negative', {
+    const negative = bindDraft(h('textarea.edit-text.model-negative', {
       'aria-label': 'Negative prompt', placeholder: noCfg ? 'Has no effect while CFG is off' : 'What to keep out of every image',
-      dataset: { key: 'd-negative' }, onchange: () => setDefaults({ negative_prompt: negative.value }),
-    });
-    negative.value = df.negative_prompt ?? '';
-    const refArgs = takesRefs() && h('input.seed-input.text', {
-      value: df.ref_image_args ?? '', placeholder: 'none · e.g. resize_before_vae=false', spellcheck: false,
+      dataset: { key: 'd-negative' },
+    }), df.negative_prompt, (value) => ({ defaults: { negative_prompt: value } }));
+    const refArgs = takesRefs() && bindDraft(h('input.seed-input.text', {
+      placeholder: 'none · e.g. resize_before_vae=false', spellcheck: false,
       'aria-label': 'Reference image args', dataset: { key: 'd-ref-args' },
-      onchange: () => setDefaults({ ref_image_args: refArgs.value.trim() || null }),
       onkeydown: enter,
-    });
+    }), df.ref_image_args, (value) => ({ defaults: { ref_image_args: value.trim() || null } }));
     return h('section.mc-section', { id: 'mc-sampling' },
       sectionHead('Sampling', 'Every image starts here. A message\'s own settings still win.', h('span.spacer'),
         h('button.btn.btn-ghost.mc-small-btn', { type: 'button', onclick: () => patch({ reset_defaults: true }, 'Back to the family\'s defaults') }, 'Reset to family')),
       h('div.mc-table',
         row('Size', [h('div.mc-aspects', aspects),
           // A size can't be empty: clearing it keeps the one it had.
-          h('span.mc-size-pair', numInput('width', w, { step: 8, label: 'Width', className: 'mc-big', onset: (x) => (x ? setDefaults({ width: x }) : render()) }), '×',
-            numInput('height', ht, { step: 8, label: 'Height', className: 'mc-big', onset: (x) => (x ? setDefaults({ height: x }) : render()) }))], ['width', 'height']),
+          h('span.mc-size-pair', numInput('width', w, { step: 8, label: 'Width', className: 'mc-big', allowEmpty: false }), '×',
+            numInput('height', ht, { step: 8, label: 'Height', className: 'mc-big', allowEmpty: false }))], ['width', 'height']),
         row('Steps', h('div.mc-stepper',
           h('button', { type: 'button', 'aria-label': 'One step fewer', onclick: () => stepBy(-1) }, '−'),
           numInput('steps', steps, { min: 1, label: 'Steps', className: 'mc-big' }),
@@ -1594,6 +1297,7 @@ export function modelScreen({ id, navigate }) {
   function presetCell(name, key, show) {
     const p = d.presets[name];
     const df = d.defaults;
+    const field = `p-${name}-${key}`;
     const own = key === 'sampler' ? p.sampler != null || p.scheduler != null : key === 'size' ? false : p[key] != null;
     const text = own ? show(key, p) : show(key, df) ?? 'engine';
     if (key === 'size') return h('span.mc-mcell.dim', { title: 'Presets keep the model\'s size' }, text);
@@ -1617,33 +1321,39 @@ export function modelScreen({ id, navigate }) {
         return;
       }
       // Numbers: edited in place (kept across a re-render); empty goes back to the model's.
-      editing = { name, key, draft: p[key] == null ? '' : String(p[key]) };
+      editing = { name, key };
       render();
-      const input = main.querySelector(`[data-key="${CSS.escape(`p-${name}-${key}`)}"]`);
+      const input = main.querySelector(`[data-key="${CSS.escape(field)}"]`);
       input?.focus();
       input?.select();
     };
     const label = `${name} · ${key === 'cfg_scale' ? 'CFG' : key === 'img_cfg_scale' ? 'image guidance' : key.replace('_', ' ')}`;
     if (editing?.name === name && editing.key === key) {
       const integer = key === 'steps';
-      const commit = () => {
-        const raw = editing.draft.trim();
-        editing = null;
+      const input = bindDraft(h('input.mc-cell-input', {
+        type: 'number', step: integer ? 1 : 0.1, placeholder: show(key, df) ?? 'engine', 'aria-label': label,
+        dataset: { key: field },
+        onkeydown: (ev) => {
+          if (ev.key === 'Enter') { ev.preventDefault(); input.blur(); }
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            editor.discard(field);
+            editing = null;
+            render();
+          }
+        },
+      }), p[key], (value) => {
+        const raw = value.trim();
         const v = integer ? Number.parseInt(raw, 10) : Number(raw);
         const next = raw === '' ? null : Number.isFinite(v) ? v : p[key] ?? null;
-        if (same(next, p[key])) render();
-        else set({ [key]: next });
-      };
-      const input = h('input.mc-cell-input', {
-        type: 'number', step: integer ? 1 : 0.1, value: editing.draft, placeholder: show(key, df) ?? 'engine', 'aria-label': label,
-        dataset: { key: `p-${name}-${key}` },
-        oninput: () => { if (editing) editing.draft = input.value; },
-        onkeydown: (ev) => {
-          if (ev.key === 'Enter') { ev.preventDefault(); commit(); }
-          if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); editing = null; render(); }
+        return same(next, p[key]) ? null : { presets: { [name]: { [key]: next } } };
+      }, {
+        onCommit: (saving) => {
+          if (editing?.name !== name || editing.key !== key) return;
+          editing = null;
+          if (!saving) render();
         },
-        // Only when the person leaves it, not when a re-render takes it away.
-        onblur: () => { if (input.isConnected && editing?.name === name && editing.key === key) commit(); },
       });
       return h('span.mc-mcell.editing', input);
     }
@@ -1680,33 +1390,23 @@ export function modelScreen({ id, navigate }) {
   }
 
   function launchCell() {
-    const fmt = h('select.seed-input', { 'aria-label': '--vae-format', dataset: { key: 'l-vae' }, onchange: () => patch({ launch: { vae_format: fmt.value } }) },
-      VAE_FORMATS.map((f) => h('option', { value: f, selected: (d.launch.vae_format ?? '') === f }, f || 'its family\'s')));
-    const args = h('input.seed-input.text', {
-      value: Object.entries(d.launch.model_args).map(([k, v]) => `${k}=${v}`).join(','), placeholder: 'key=value,…', spellcheck: false,
+    const fmt = bindDraft(h('select.seed-input', { 'aria-label': '--vae-format', dataset: { key: 'l-vae' } },
+      VAE_FORMATS.map((f) => h('option', { value: f }, f || 'its family\'s'))),
+    d.launch.vae_format, (value) => ({ launch: { vae_format: value } }), { event: 'change' });
+    const args = bindDraft(h('input.seed-input.text', {
+      placeholder: 'key=value,…', spellcheck: false,
       'aria-label': '--model-args', dataset: { key: 'l-args' },
-      onchange: () => {
-        const parsed = Object.fromEntries(args.value.split(',').map((x) => x.trim()).filter(Boolean)
-          .map((x) => { const [k, ...v] = x.split('='); return [k.trim(), v.join('=').trim() || 'true']; }));
-        patch({ launch: { model_args: parsed } });
-      },
       onkeydown: enter,
+    }), Object.entries(d.launch.model_args).map(([k, v]) => `${k}=${v}`).join(','), (value) => {
+      const parsed = Object.fromEntries(value.split(',').map((x) => x.trim()).filter(Boolean)
+        .map((x) => { const [k, ...v] = x.split('='); return [k.trim(), v.join('=').trim() || 'true']; }));
+      return { launch: { model_args: parsed } };
     });
-    const extra = h('input.seed-input.text', {
-      value: formatArgv(d.launch.extra_args), placeholder: 'e.g. --offload-to-cpu --vae-tiling', spellcheck: false, 'aria-label': 'Extra arguments',
+    const extra = bindDraft(h('input.seed-input.text', {
+      placeholder: 'e.g. --offload-to-cpu --vae-tiling', spellcheck: false, 'aria-label': 'Extra arguments',
       dataset: { key: 'l-extra' },
-      onchange: () => {
-        try {
-          const extra_args = parseArgv(extra.value);
-          extra.setCustomValidity('');
-          patch({ launch: { extra_args } });
-        } catch (err) {
-          extra.setCustomValidity(err.message);
-          extra.reportValidity();
-        }
-      },
       onkeydown: enter,
-    });
+    }), formatArgv(d.launch.extra_args), (value) => ({ launch: { extra_args: parseArgv(value) } }));
     return h('div.tray-cell',
       h('label.model-field', h('span.mono-meta', '--vae-format'), h('span.seed-field', fmt)),
       h('label.model-field.wide', h('span.mono-meta', '--model-args'), h('span.seed-field', args)),
@@ -1715,25 +1415,23 @@ export function modelScreen({ id, navigate }) {
   }
 
   function promptCell() {
-    const area = h('textarea.edit-text.lib-notes', {
+    const area = bindDraft(h('textarea.edit-text.lib-notes', {
       'aria-label': 'How to prompt it', placeholder: d.family_prompt_hint ?? 'Natural language: a detailed description of the image.',
-      dataset: { key: 'prompt' }, onchange: () => patch({ prompt_hint: area.value }),
-    });
-    area.value = d.prompt_hint ?? '';
+      dataset: { key: 'prompt' },
+    }), d.prompt_hint, (value) => ({ prompt_hint: value }));
     return h('div.tray-cell', h('span.eyebrow', 'How to prompt it'), area,
       h('span.tray-hint.wrap', 'Told to the chat model when it writes prompts for this model. Empty: the family\'s note.'));
   }
 
   function notesCell() {
-    const area = h('textarea.edit-text.lib-notes', {
-      'aria-label': 'Notes', placeholder: 'What it is good at, settings that work…', dataset: { key: 'notes' }, onchange: () => patch({ notes: area.value }),
-    });
-    area.value = d.notes;
+    const area = bindDraft(h('textarea.edit-text.lib-notes', {
+      'aria-label': 'Notes', placeholder: 'What it is good at, settings that work…', dataset: { key: 'notes' },
+    }), d.notes, (value) => ({ notes: value }));
     return h('div.tray-cell', h('span.eyebrow', 'Notes'), area);
   }
 
   function tagsCell() {
-    const toggle = (t) => patch({ tags: d.tags.includes(t) ? d.tags.filter((x) => x !== t) : [...d.tags, t] });
+    const toggle = (t) => patch(({ tags }) => ({ tags: tags.includes(t) ? tags.filter((x) => x !== t) : [...tags, t] }));
     const all = [...new Set([...d.tags, ...(lib?.tags ?? []), 'Photo', 'Art', 'Fast'])];
     return h('div.tray-cell', h('span.eyebrow', 'Tags'),
       h('div.tray-opts', all.map((t) => h('button.pick.lib-tag', {
@@ -1743,7 +1441,7 @@ export function modelScreen({ id, navigate }) {
         type: 'button',
         onclick: async () => {
           const t = (await dialog({ title: 'New tag', input: { placeholder: 'Tag' }, confirm: 'Add' }))?.trim();
-          if (t) patch({ tags: [...d.tags, t] });
+          if (t) patch(({ tags }) => ({ tags: [...tags, t] }));
         },
       }, '+ New')));
   }
@@ -1803,11 +1501,12 @@ export function modelScreen({ id, navigate }) {
   }
 
   load();
+  const stopWatching = watchDownloads(updateDownloads);
   return {
     el,
     destroy() {
       gone = true;
-      clearTimeout(poll);
+      stopWatching();
       status.destroy();
       strip.destroy();
     },

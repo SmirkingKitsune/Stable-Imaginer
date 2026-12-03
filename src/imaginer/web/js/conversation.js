@@ -15,6 +15,7 @@
 import { portrait } from './agents.js';
 import { setImage } from './api.js';
 import { announce, connectionStrip, dialog, menu, modelName, statusLine, toast, toastRefusal } from './chrome.js';
+import { createBranchEdit } from './branch-edit.js';
 import { corners, h, icon, iconButton, clear } from './dom.js';
 import {
   argsLine, clock, imagesSummary, loraName, lorasWord, parseArgs, plural, ratioOf, specOf, truncate,
@@ -25,7 +26,7 @@ import {
 import { convHash } from './origin.js';
 import { promptBar } from './promptbar.js';
 import {
-  agentOfMessage, byLabel, cancelJob, connection, currentBranch, editEngine, ensureLoaded, imageEngine, images, libraryLora,
+  agentOfMessage, byLabel, cancelJob, connection, currentBranch, editEngine, ensureLoaded, imageEngine, images, isJobCancelling, libraryLora,
   loraLibrary, maskHint, on, pathOf, refsHint, remove, rename, retry, reloadConversation, running, select, send, setArchivedFlag,
   siblingsOf, stale, stop,
 } from './store.js';
@@ -41,10 +42,13 @@ const openCalls = new Set(); // "<message id>:<tool call id>" of calls shown in 
 const PLACEHOLDER = 'Reply, or name an image like img-2…';
 
 export function conversationScreen({ id, navigate, focusBar = false }) {
+  const chatHash = location.hash;
   let c = null;
   let first = true;
-  let editing = null; // id of the user message being edited
-  let editText = '';
+  let gone = false;
+  const branchEdit = createBranchEdit({
+    send: (message) => send(id, message), isBusy: () => running(id), onChange: render, onError: toastRefusal,
+  });
 
   const title = h('span.topbar-title', '…');
   const meta = h('span.topbar-meta');
@@ -105,7 +109,7 @@ export function conversationScreen({ id, navigate, focusBar = false }) {
   const blocks = new Map(); // key -> {sig, el}
 
   function render() {
-    if (!c) return;
+    if (gone || !c) return;
     title.textContent = c.info?.title || 'Untitled';
     document.title = `${c.info?.title || 'Untitled'} · Stable-Imaginer`;
     const forked = c.branches.length > 1;
@@ -120,7 +124,8 @@ export function conversationScreen({ id, navigate, focusBar = false }) {
     bar.refresh();
 
     const path = pathOf(c);
-    if (editing && !path.some((m) => m.id === editing)) editing = null;
+    const session = branchEdit.session;
+    if (session && !path.some((m) => m.id === session.message.id)) branchEdit.close(session);
     const stick = first || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
     const ctx = context(path);
     const wanted = groups(path).map((g) => block(g, ctx));
@@ -130,12 +135,15 @@ export function conversationScreen({ id, navigate, focusBar = false }) {
     const keep = new Set(wanted.map((b) => b.key));
     for (const key of blocks.keys()) if (!keep.has(key)) blocks.delete(key);
     // While editing, what follows the edited message is only context: it stays on its branch.
-    const editAt = wanted.findIndex((b) => b.key === editing);
+    const editAt = wanted.findIndex((b) => b.key === branchEdit.session?.message.id);
     wanted.forEach((b, i) => {
       b.el.classList.toggle('dim', editAt !== -1 && i > editAt);
       if (thread.children[i] !== b.el) thread.insertBefore(b.el, thread.children[i] ?? null);
     });
     while (thread.children.length > wanted.length) thread.lastChild.remove();
+    // Update the button in place so submission changes leave the editor and caret intact.
+    const submitButton = thread.querySelector('.editing .btn-branch');
+    if (submitButton) submitButton.disabled = running(id) || branchEdit.submitting;
     if (stick && editAt === -1) scroller.scrollTop = scroller.scrollHeight;
     first = false;
   }
@@ -193,7 +201,8 @@ export function conversationScreen({ id, navigate, focusBar = false }) {
     const sig = JSON.stringify(signature(g, ctx));
     const cached = blocks.get(g.key);
     if (cached?.sig === sig) return { key: g.key, el: cached.el };
-    const node = g.kind === 'user' ? (g.key === editing ? editorBlock(g.messages[0]) : userBlock(g.messages[0]))
+    const session = branchEdit.session;
+    const node = g.kind === 'user' ? (g.key === session?.message.id ? editorBlock(g.messages[0], session) : userBlock(g.messages[0]))
       : g.kind === 'error' ? errorBlock()
         : assistantBlock(g.messages, ctx);
     blocks.set(g.key, { sig, el: node });
@@ -205,8 +214,8 @@ export function conversationScreen({ id, navigate, focusBar = false }) {
     if (g.kind === 'error') return [c.error];
     if (g.kind === 'user') {
       const m = g.messages[0];
-      const edit = m.id === editing && [c.branches.length, currentBranch(c)?.name];
-      return [m.content_text, m.attachments.map(art), m.metadata, siblingsOf(c, m).map((s) => s.id), running(id), edit];
+      const edit = m.id === branchEdit.session?.message.id && [c.branches.length, currentBranch(c)?.name];
+      return [m.content_text, m.attachments.map(art), m.metadata, siblingsOf(c, m).map((s) => s.id), !edit && running(id), edit];
     }
     const agent = agentOfMessage(c, g.messages[0]);
     return [running(id), stale(id) && connection().status, agent && [agent.name, agent.portrait.url, agent.portrait.images.length],
@@ -218,7 +227,7 @@ export function conversationScreen({ id, navigate, focusBar = false }) {
         const job = jobFor(ctx, key, result);
         return [
           call.function.arguments, openCalls.has(key),
-          job && [job.id, job.status, job.progress, job.seed, job.params, job.outputs.map((o) => art(o.artifact_id))],
+          job && [job.id, job.status, job.progress, job.seed, job.params, job.outputs.map((o) => art(o.artifact_id)), isJobCancelling(c, job.id)],
           result && [result.id, result.status, result.content_text, result.attachments.map(art)],
           result && siblingsOf(c, result).map((s) => s.id),
           (parseArgs(call.function.arguments)?.images ?? []).map((l) => byLabel(c, l)?.id),
@@ -300,24 +309,24 @@ export function conversationScreen({ id, navigate, focusBar = false }) {
   }
 
   /** Design 2d: the message as an editor. Sending forks; everything below stays put. */
-  function editorBlock(m) {
+  function editorBlock(m, session) {
     // "@" picks one of the message's own images (the edit keeps its attachments) or a LoRA.
     const attached = m.attachments.map((aid) => c.artifacts.get(aid)).filter((a) => a?.mime?.startsWith('image/'));
     const input = mentionEditor({
       images: () => attached.map((a) => ({ ref: a.label, source: sourceWord(a), fill: (img) => setImage(img, a) })),
       loras: engineLoras,
       className: 'edit-text', label: 'Edit your message',
-      onInput: (text) => { editText = text; },
+      onInput: (text) => { session.text = text; },
       onKey: (e) => {
         if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
-          submitEdit(m);
+          submitEdit(session);
         } else if (e.key === 'Escape') {
-          stopEdit();
+          stopEdit(session);
         }
       },
     });
-    input.setText(editText);
+    input.setText(session.text);
     const branch = currentBranch(c)?.name ?? 'this branch';
     return h('section.msg.user.editing.blueprint',
       corners(),
@@ -326,8 +335,8 @@ export function conversationScreen({ id, navigate, focusBar = false }) {
       input.el,
       h('div.edit-row',
         h('span.edit-hint', `Messages below stay on ${branch}. Nothing is deleted.`),
-        h('button.btn-line', { type: 'button', onclick: stopEdit }, icon('chevronLeft', 15), 'Cancel'),
-        h('button.btn-branch.blueprint', { type: 'button', disabled: running(id), onclick: () => submitEdit(m) },
+        h('button.btn-line', { type: 'button', onclick: () => stopEdit(session) }, icon('chevronLeft', 15), 'Cancel'),
+        h('button.btn-branch.blueprint', { type: 'button', onclick: () => submitEdit(session) },
           corners(), icon('branch', 15), 'Branch from here')));
   }
 
@@ -594,7 +603,7 @@ export function conversationScreen({ id, navigate, focusBar = false }) {
           h('div.step-bar', h('i', { style: { width: `${pct}%` } })),
           h('span.mono-meta', engine)),
         h('button.btn-line', {
-          type: 'button', disabled: lost,
+          type: 'button', disabled: lost || isJobCancelling(c, job.id),
           onclick: () => cancelJob(c, job.id).catch((err) => toast(err.message)),
         }, h('span.stop-square.hollow'), 'Cancel job')));
   }
@@ -681,37 +690,31 @@ export function conversationScreen({ id, navigate, focusBar = false }) {
   }
 
   function startEdit(m) {
-    editing = m.id;
-    editText = m.content_text ?? '';
+    branchEdit.open(m);
     render();
     const input = thread.querySelector('.edit-text');
     if (input) caretToEnd(input);
     input?.closest('.msg')?.scrollIntoView({ block: 'nearest' });
   }
 
-  function stopEdit() {
-    editing = null;
+  function stopEdit(session) {
+    branchEdit.close(session);
     render();
   }
 
-  async function submitEdit(m) {
-    const text = editText.trim();
-    const attachments = m.attachments.map((aid) => c.artifacts.get(aid)).filter(Boolean).map((artifact) => ({ artifact }));
-    if (!text && !attachments.length) return;
-    try {
-      await send(id, {
-        text, attachments, options: m.metadata?.image_options ?? null,
-        mode: m.metadata?.mode ?? null, qa: m.metadata?.qa ?? null, editOf: m.id,
-      });
-      editing = null;
-      render();
-    } catch (err) {
-      toastRefusal(err); // the editor stays open with the text
-    }
+  function submitEdit(session) {
+    const attachments = session.message.attachments
+      .map((aid) => c.artifacts.get(aid)).filter(Boolean).map((artifact) => ({ artifact }));
+    void branchEdit.submit(session, attachments);
   }
 
   function doRetry(result) {
-    retry(id, result.id).catch((err) => toastRefusal(err));
+    retry(c, result.id).catch((err) => toastRefusal(err));
+  }
+
+  function returnToGallery() {
+    // The URL can change before the router unmounts this chat.
+    if (!gone && location.hash === chatHash) navigate('#/');
   }
 
   async function toggleArchive() {
@@ -719,7 +722,7 @@ export function conversationScreen({ id, navigate, focusBar = false }) {
     try {
       await setArchivedFlag(id, archived);
       toast(archived ? 'Archived.' : 'Back in the gallery.');
-      if (archived) navigate('#/');
+      if (archived) returnToGallery();
     } catch (err) {
       toast(err.message);
     }
@@ -741,7 +744,7 @@ export function conversationScreen({ id, navigate, focusBar = false }) {
     if (!ok) return;
     try {
       await remove(id);
-      navigate('#/');
+      returnToGallery();
     } catch (err) {
       toast(err.message);
     }
@@ -783,6 +786,8 @@ export function conversationScreen({ id, navigate, focusBar = false }) {
     el,
     bar,
     destroy() {
+      gone = true;
+      branchEdit.close();
       dockSize.disconnect();
       unsubscribe.forEach((u) => u());
       status.destroy();

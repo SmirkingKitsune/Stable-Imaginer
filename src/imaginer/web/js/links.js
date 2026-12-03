@@ -10,7 +10,9 @@ import { api } from './api.js';
 import { connectionStrip, dialog, statusLine, toast } from './chrome.js';
 import { append, corners, h, icon, iconButton, clear } from './dom.js';
 import { ago, plural } from './format.js';
-import { lastPlace, loadBackends } from './store.js';
+import { createLinkPairing } from './link-pairing.js';
+import { linkSharing } from './link-sharing.js';
+import { emit, lastPlace, loadBackends, on } from './store.js';
 
 const POLL_MS = 5000;
 const STATUS = { ok: 'LINKED', unknown: 'CHECKING', unreachable: 'OFFLINE', incompatible: 'INCOMPATIBLE', unauthorized: 'REFUSED' };
@@ -18,14 +20,32 @@ const FIT = { ready: 'READY', cold: 'LOADS ON USE', unfit: 'WON’T FIT', unavai
 const GALLERY = { full: 'Full', read: 'Read only', off: 'Off' };
 const gb = (mb) => (mb == null ? null : `${(mb / 1024).toFixed(1)} GB`);
 
+// Issuing a code invalidates the previous one. Keep one request pending across view visits.
+let issuingCode = false;
+const routeSaves = new Map();
+
+/** Preserve click order for writes that share a route, even across screen visits. */
+function saveRoutes(linkId, engine, tasks) {
+  const previous = tasks.map((task) => routeSaves.get(task)).filter(Boolean);
+  const save = Promise.allSettled(previous).then(() => api.useLinked(linkId, { engine, tasks }));
+  for (const task of tasks) routeSaves.set(task, save);
+  return save.finally(() => {
+    for (const task of tasks) {
+      if (routeSaves.get(task) === save) routeSaves.delete(task);
+    }
+  });
+}
+
 export function linksScreen({ navigate }) {
+  const viewHash = location.hash;
   let overview = null;
   let engines = [];
   let found = [];
-  let code = null; // {code, expires_at}
   let poll = null;
   let tick = null;
   let gone = false;
+  let refreshRun = 0;
+  let appliedRefresh = 0;
   let deferred = false; // a poll arrived while typing: render once focus leaves the field
 
   const status = statusLine();
@@ -37,46 +57,104 @@ export function linksScreen({ navigate }) {
     h('div.only-wide', status.el),
     h('button.btn-line', { type: 'button', onclick: () => refresh({ probe: true }) }, icon('retry', 15), 'Check all'));
   const main = h('main.links-main');
+  const linked = h('div.engine-cells');
   const strip = connectionStrip();
   const el = h('div.screen.links', header, strip.el, main);
+  const allowButton = h('button.btn.btn-secondary.engine-go', {
+    type: 'button', disabled: issuingCode, onclick: allow,
+  }, icon('plus', 14), 'Allow a link');
+  const codeValue = h('span.pair-code');
+  const codeInstructions = h('span.mono-meta.wrap');
+  const codeLeft = h('span.mono-meta.code-left');
+  const codePanel = h('div.tray-cell.row-cell.code-cell.blueprint', { hidden: true }, corners(),
+    h('div.cell-grow', h('span.eyebrow', 'Pairing code'), codeValue, codeInstructions, codeLeft),
+    iconButton('x', 'Hide the code', hideCode));
 
   // Typed into the form survives the polls: the form is built once.
   const urlInput = h('input.seed-input', { type: 'url', placeholder: 'http://nas.local:8700', spellcheck: false, 'aria-label': 'Address of the other instance' });
   const codeInput = h('input.seed-input', { type: 'text', placeholder: 'XXXX-XXXX', spellcheck: false, autocomplete: 'off', 'aria-label': 'Pairing code' });
   const nameInput = h('input.seed-input', { type: 'text', placeholder: 'name here (optional)', spellcheck: false, 'aria-label': 'Name for the link' });
-  const linkBtn = h('button.btn.btn-primary.blueprint', { type: 'button', onclick: () => link() }, corners(), icon('link', 14), 'Link');
-  codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') link(); });
+  const linkBtn = h('button.btn.btn-primary.blueprint', { type: 'submit' }, corners(), icon('link', 14), 'Link');
+  const fields = { url: urlInput, code: codeInput, name: nameInput };
+  const pairing = createLinkPairing({
+    pair: api.link,
+    onChange: renderPairing,
+    onLinked(link) {
+      if (gone) return;
+      toast(`Linked with ${link.peer_name}`);
+      void refresh();
+    },
+    onError(error) { if (!gone) toast(error.message, { error: true }); },
+  });
+  for (const [field, input] of Object.entries(fields)) {
+    input.addEventListener('input', () => pairing.edit(field, input.value));
+  }
+  const form = h('form.link-form', {
+    noValidate: true,
+    onsubmit: (event) => { event.preventDefault(); void pairing.submit(); },
+  }, h('label.seed-field', icon('server', 13), urlInput),
+  h('label.seed-field', icon('hash', 13), codeInput),
+  h('label.seed-field', nameInput), linkBtn);
 
   async function refresh({ probe = false } = {}) {
+    let run = ++refreshRun;
+    let readRevision = linkSharing.revision;
     try {
       const [next, list, near] = await Promise.all([
         api.links(), api.engines(), api.discovered().catch(() => []),
       ]);
       if (gone) return;
+      let snapshot = next;
       if (probe) {
         await Promise.all(next.links.map((l) => api.refreshLink(l.id).catch(() => null)));
-        overview = await api.links();
-      } else overview = next;
+        if (gone) return;
+        run = ++refreshRun;
+        readRevision = linkSharing.revision;
+        snapshot = await api.links();
+      }
+      if (gone || run < appliedRefresh) return;
+      appliedRefresh = run;
+      overview = snapshot;
       engines = list.filter((e) => e.type !== 'linked');
       found = near;
+      linkSharing.applyOverview(snapshot, readRevision);
     } catch (err) {
       if (!gone && !overview) clear(main).append(h('div.notice', err.message));
       return;
     }
+    renderWhenReady();
+  }
+
+  function renderWhenReady() {
+    renderLinked();
     if (main.contains(document.activeElement) && document.activeElement.matches('input:not([type=checkbox])')) {
       deferred = true;
       return;
     }
+    deferred = false;
     render();
   }
   main.addEventListener('focusout', () => setTimeout(() => {
     if (deferred && !main.contains(document.activeElement)) { deferred = false; render(); }
   }));
 
-  function render() {
+  function renderLinked() {
+    if (gone || !overview) return;
     const o = overview;
     meta.textContent = [o.settings_file && `saves to ${o.settings_file.split(/[\\/]/).slice(-2).join('/')}`,
       plural(o.links.length, 'link')].filter(Boolean).join(' · ');
+    append(clear(linked), o.links.length ? o.links.map(linkCell) : [h('div.tray-cell',
+      h('span.eyebrow', 'Links'),
+      h('span.tray-hint.wrap', o.enabled
+        ? 'Not linked yet. Allow a link here and type the code on the other instance, or link with one below using the code it shows.'
+        : 'Turn linking on to see other instances here.'))]);
+  }
+
+  function render() {
+    if (gone || !overview) return;
+    const focus = main.contains(document.activeElement) && document.activeElement.dataset.shareControl;
+    const o = overview;
+    codeInstructions.textContent = `On the other instance: Linked instances › link with ${o.advertise_url} and this code.`;
     append(clear(main), [
       h('div.engine-head',
         h('div.engine-title',
@@ -86,20 +164,16 @@ export function linksScreen({ navigate }) {
             h('span.state', { class: o.enabled ? 'done' : 'wait' }, o.enabled ? 'LINKING ON' : 'LINKING OFF'),
             h('span.mono-meta', [o.advertise_url && `reachable at ${o.advertise_url}`, `id ${o.instance_id.slice(-12)}`,
               o.enabled && (o.discovery ? 'visible on the network' : 'not advertised')].filter(Boolean).join(' · ')))),
-        o.enabled && h('button.btn.btn-secondary.engine-go', { type: 'button', onclick: () => allow() }, icon('plus', 14), 'Allow a link')),
+        o.enabled && allowButton),
       !o.enabled && offNote(),
-      code && codeCell(),
-      h('div.engine-grid',
-        h('div.engine-cells', o.links.length ? o.links.map(linkCell) : h('div.tray-cell',
-          h('span.eyebrow', 'Links'),
-          h('span.tray-hint.wrap', o.enabled
-            ? 'Not linked yet. Allow a link here and type the code on the other instance, or link with one below using the code it shows.'
-            : 'Turn linking on to see other instances here.'))),
+      o.enabled && codePanel,
+      h('div.engine-grid', linked,
         h('div.engine-cells',
           o.enabled && addCell(),
           o.enabled && found.length > 0 && foundCell(),
           shareCell())),
     ]);
+    if (focus) main.querySelector(`[data-share-control="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
   }
 
   function offNote() {
@@ -113,76 +187,64 @@ export function linksScreen({ navigate }) {
 
   // --- pairing ---------------------------------------------------------------------------
 
+  const isCodeViewCurrent = () => !gone && location.hash === viewHash && overview?.enabled;
+
   async function allow() {
+    if (issuingCode || !isCodeViewCurrent()) return;
+    issuingCode = true;
+    allowButton.disabled = true;
+    hideCode();
     try {
-      code = await api.pairingCode();
+      const code = await api.pairingCode();
+      if (isCodeViewCurrent()) showCode(code);
     } catch (err) {
-      toast(err.message, { error: true });
-      return;
+      if (isCodeViewCurrent()) toast(err.message, { error: true });
+    } finally {
+      issuingCode = false;
+      emit('link-code');
     }
-    render();
-    clearInterval(tick);
-    tick = setInterval(() => {
-      if (!code || Date.parse(code.expires_at) <= Date.now()) {
-        code = null;
-        clearInterval(tick);
-        render();
+  }
+
+  function showCode({ code, expires_at }) {
+    const expiresAt = Date.parse(expires_at);
+    if (!Number.isFinite(expiresAt)) return;
+    codeValue.textContent = code;
+    codePanel.hidden = false;
+    function updateCountdown() {
+      const remaining = expiresAt - Date.now();
+      if (remaining <= 0 || !isCodeViewCurrent()) {
+        hideCode();
         return;
       }
-      const left = main.querySelector('.code-left');
-      if (left) left.textContent = leftOf(code);
-    }, 1000);
-  }
-
-  function leftOf(c) {
-    const s = Math.max(0, Math.round((Date.parse(c.expires_at) - Date.now()) / 1000));
-    return `valid ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} more · single use`;
-  }
-
-  function codeCell() {
-    return h('div.tray-cell.row-cell.code-cell.blueprint', corners(),
-      h('div.cell-grow',
-        h('span.eyebrow', 'Pairing code'),
-        h('span.pair-code', code.code),
-        h('span.mono-meta.wrap', `On the other instance: Linked instances › link with ${overview.advertise_url} and this code.`),
-        h('span.mono-meta.code-left', leftOf(code))),
-      iconButton('x', 'Hide the code', () => { code = null; clearInterval(tick); render(); }));
-  }
-
-  async function link() {
-    const url = urlInput.value.trim().replace(/\/+$/, '');
-    const typed = codeInput.value.trim();
-    if (!url || !typed) {
-      toast('Enter the other instance’s address and the code it shows.', { error: true });
-      return;
+      const s = Math.round(remaining / 1000);
+      codeLeft.textContent = `valid ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} more · single use`;
     }
-    const body = { url, code: typed };
-    const name = nameInput.value.trim();
-    if (name) body.name = name;
-    linkBtn.disabled = true;
-    try {
-      const made = await api.link(body);
-      codeInput.value = '';
-      nameInput.value = '';
-      document.activeElement?.blur();
-      toast(`Linked with ${made.peer_name}`);
-      await refresh();
-    } catch (err) {
-      toast(err.message, { error: true });
-    } finally {
-      linkBtn.disabled = false;
+    updateCountdown();
+    if (!codePanel.hidden) tick = setInterval(updateCountdown, 1000);
+  }
+
+  function hideCode() {
+    clearInterval(tick);
+    tick = null;
+    codePanel.hidden = true;
+    codeValue.textContent = '';
+    codeLeft.textContent = '';
+  }
+
+  function renderPairing() {
+    if (gone) return;
+    for (const [field, input] of Object.entries(fields)) {
+      const value = pairing.draft[field];
+      if (input.value !== value) input.value = value;
     }
+    linkBtn.disabled = pairing.pending;
   }
 
   function addCell() {
     return h('div.tray-cell',
       h('div.cell-head', h('span.eyebrow', 'Link with an instance'), h('span.spacer'),
         h('span.tray-hint', 'the code comes from “Allow a link” there')),
-      h('div.link-form',
-        h('label.seed-field', icon('server', 13), urlInput),
-        h('label.seed-field', icon('hash', 13), codeInput),
-        h('label.seed-field', nameInput),
-        linkBtn));
+      form);
   }
 
   function foundCell() {
@@ -195,7 +257,7 @@ export function linksScreen({ navigate }) {
           h('span.engine-meta', [f.url, f.link_id ? 'linked' : null].filter(Boolean).join(' · '))),
         !f.link_id && h('button.mini', {
           type: 'button',
-          onclick: () => { urlInput.value = f.url; codeInput.focus(); },
+          onclick: () => { pairing.edit('url', f.url); codeInput.focus(); },
         }, 'Link…'))));
   }
 
@@ -241,12 +303,13 @@ export function linksScreen({ navigate }) {
 
   async function use(l, e, tasks) {
     try {
-      await api.useLinked(l.id, { engine: e.name, tasks });
-      toast(`${tasks.includes('chat') ? 'Chat' : 'Images'} now run on ${l.peer_name} (${e.name})`);
+      await saveRoutes(l.id, e.name, tasks);
       loadBackends();
+      if (gone || location.hash !== viewHash) return;
+      toast(`${tasks.includes('chat') ? 'Chat' : 'Images'} now run on ${l.peer_name} (${e.name})`);
       await refresh();
     } catch (err) {
-      toast(err.message, { error: true });
+      if (!gone && location.hash === viewHash) toast(err.message, { error: true });
     }
   }
 
@@ -280,50 +343,49 @@ export function linksScreen({ navigate }) {
   // --- sharing ---------------------------------------------------------------------------
 
   function shareCell() {
-    const o = overview;
+    const settings = linkSharing.settings;
+    const saving = linkSharing.pending ? (linkSharing.needsOverview ? 'Waiting to save…' : 'Saving…') : '';
     return h('div.tray-cell',
       h('div.cell-head', h('span.eyebrow', 'Shared from here'), h('span.spacer'),
+        saving && h('span.mono-meta', { role: 'status' }, saving),
         h('span.tray-hint', 'linked instances may use these')),
       engines.length ? engines.map((e) => {
-        const share = o.share[e.name];
+        const share = Object.hasOwn(settings.share, e.name) ? settings.share[e.name] : null;
         return h('div.share-row',
-          h('label.check', h('input', { type: 'checkbox', checked: !!share, onchange: (ev) => setShare(e.name, ev.target.checked ? { remote_start: false } : null) }),
+          h('label.check', h('input', {
+            type: 'checkbox', checked: !!share, dataset: { shareControl: `share:${e.name}` },
+            onchange: (ev) => linkSharing.setShared(e.name, ev.target.checked),
+          }),
             h('span.engine-name', e.name, h('span.engine-default', e.kind === 'llm' ? 'chat' : 'image'))),
           h('label.check.small', { class: share && e.launchable ? '' : 'off', title: e.launchable ? null : 'Only engines started by this instance can be started for others' },
             h('input', {
               type: 'checkbox', checked: !!share?.remote_start, disabled: !share || !e.launchable,
-              onchange: (ev) => setShare(e.name, { remote_start: ev.target.checked }),
+              dataset: { shareControl: `start:${e.name}` },
+              onchange: (ev) => linkSharing.setRemoteStart(e.name, ev.target.checked),
             }), h('span.mono-meta', 'may start it')));
       }) : h('span.tray-hint', 'No local engines to share.'),
       h('div.cell-head', h('span.eyebrow', 'Conversations here'), h('span.spacer'),
         h('div.tray-seg.small', { role: 'group', 'aria-label': 'What linked instances may do with this instance’s conversations' },
           Object.entries(GALLERY).map(([key, text]) => h('button.pick', {
-            type: 'button', class: o.gallery === key ? 'on' : '', 'aria-pressed': String(o.gallery === key),
-            onclick: () => save({ gallery: key }),
+            type: 'button', class: settings.gallery === key ? 'on' : '', 'aria-pressed': String(settings.gallery === key),
+            dataset: { shareControl: `gallery:${key}` },
+            onclick: () => linkSharing.setGallery(key),
           }, text)))),
       h('span.tray-hint.wrap', {
         full: 'Linked instances list them, and can continue them: turns run here, with these engines.',
         read: 'Linked instances list and open them, but can’t change them.',
         off: 'Linked instances don’t see them.',
-      }[o.gallery]));
+      }[settings.gallery]));
   }
 
-  function setShare(name, value) {
-    const share = Object.fromEntries(Object.entries(overview.share).map(([k, v]) => [k, { remote_start: v.remote_start }]));
-    if (value) share[name] = value;
-    else delete share[name];
-    save({ share });
-  }
-
-  async function save(patch) {
-    try {
-      overview = await api.linkSettings(patch);
-      render();
-    } catch (err) {
-      toast(err.message, { error: true });
-      refresh();
+  const unsubscribeSharing = linkSharing.subscribe((error) => {
+    if (error) {
+      toast(error.message, { error: true });
+      void refresh();
     }
-  }
+    renderWhenReady();
+  });
+  const unsubscribeCode = on('link-code', () => { allowButton.disabled = issuingCode; });
 
   refresh();
   poll = setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
@@ -331,8 +393,10 @@ export function linksScreen({ navigate }) {
     el,
     destroy() {
       gone = true;
+      unsubscribeSharing();
+      unsubscribeCode();
       clearInterval(poll);
-      clearInterval(tick);
+      hideCode();
       status.destroy();
       strip.destroy();
     },

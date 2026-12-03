@@ -135,7 +135,7 @@ class ImageRequestOptions(_Input):
         default=None, ge=0, le=30, description="Guidance scale instead of the backend default."
     )
     negative_prompt: str | None = Field(
-        default=None, max_length=2000, description="Sent with every image call of the turn."
+        default=None, description="Sent with every image call of the turn."
     )
     transparent: bool | None = Field(
         default=None, description="Transparent (RGBA) output on or off, whatever the model asks."
@@ -170,7 +170,9 @@ class ImageRequestOptions(_Input):
 class MessageCreate(_Input):
     """A user message. The assistant's reply streams back as server-sent events."""
 
-    content: str = Field(default="", max_length=100_000)
+    content: str = Field(
+        default="", description="Message text. Up to 100,000 characters outside Raw mode."
+    )
     attachments: list[str] = Field(
         default_factory=list,
         max_length=16,
@@ -229,6 +231,12 @@ class MessageCreate(_Input):
     def _one_anchor(self) -> "MessageCreate":
         if self.parent_id is not None and self.edit_of is not None:
             raise ValueError("give parent_id or edit_of, not both")
+        return self
+
+    @model_validator(mode="after")
+    def _content_length(self) -> "MessageCreate":
+        if self.mode is not PromptMode.RAW and len(self.content) > 100_000:
+            raise ValueError("content can be at most 100,000 characters outside Raw mode")
         return self
 
 

@@ -4,6 +4,7 @@ and the linked adapter never replaying a stream that already started."""
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -70,6 +71,9 @@ class FakeLease:
 @dataclass
 class FakeRegistry:
     chat: FakeChat
+
+    def chat_request(self, name: str) -> AbstractAsyncContextManager[None]:
+        return nullcontext()
 
     async def probe(self, name: str) -> BackendHealth:
         status = BackendStatus.OK if self.chat.up else BackendStatus.DOWN

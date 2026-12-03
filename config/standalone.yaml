@@ -49,6 +49,11 @@ routing:
   t2i: sdcpp
   edit: sdcpp
 
+# Opt in if these engines use the same GPU and llama is started from the Engines screen.
+# orchestration:
+#   shared_gpu_recovery:
+#     sdcpp: llama
+
 # Hugging Face: the Engines screen finds models on the Hub and downloads them here, or uses
 # copies already in the Hugging Face cache (docs/huggingface.md). Gated repos need a Hub
 # token: Set token in the Hugging Face dialog, HF_TOKEN in the environment, or `hf auth login`.

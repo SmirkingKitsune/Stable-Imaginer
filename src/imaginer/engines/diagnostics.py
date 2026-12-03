@@ -41,6 +41,33 @@ _VAE_ENCODED = re.compile(r"\bencode_first_stage")
 VAE_SLOTS = frozenset({"vae", "tae"})
 VAE_IDLE = "the VAE hadn't run"
 
+_GPU_MEMORY = re.compile(
+    r"\b(?:cuda|hip)Malloc(?:Async)?\b.*\bout of memory\b"
+    r"|\b(?:CUDA|HIP|GPU|device|VRAM)\b(?: error)?\s*[:(]?\s*out of memory\b"
+    r"|\bout of (?:GPU|device|video) memory\b|\bout of VRAM\b"
+    r"|\b(?:cudaErrorMemoryAllocation|hipErrorOutOfMemory|(?:VK_ERROR_)?OUT_OF_DEVICE_MEMORY"
+    r"|ErrorOutOfDeviceMemory)\b",
+    re.IGNORECASE,
+)
+_GPU_CAPACITY = re.compile(
+    r"cannot make enough memory available on (?:CUDA|HIP|ROCm|Vulkan|Metal|SYCL|MUSA|CANN)\d*: "
+    r"need (?P<needed>\d+(?:\.\d+)?) M(?:i)?B device / [^,]+, "
+    r"available (?P<available>\d+(?:\.\d+)?) M(?:i)?B device\b",
+    re.IGNORECASE,
+)
+
+
+def gpu_out_of_memory(message: str) -> bool:
+    """Require a device allocation error. A generic OOM may be host memory."""
+    if _GPU_MEMORY.search(message):
+        return True
+    # SDcpp can reject a GPU workspace before attempting the allocation.
+    return any(
+        float(match["needed"]) > float(match["available"])
+        for match in _GPU_CAPACITY.finditer(message)
+    )
+
+
 # What a log line usually means, checked in order (the last one only when none matched).
 HINTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
@@ -272,6 +299,8 @@ def report(
         "hints": found,
         "log_file": str(run.log_path),
     }
+    if any(line.at >= since and gpu_out_of_memory(text) for line, text in lines):
+        details["gpu_out_of_memory"] = True
     return EngineReport(
         state=state,
         summary=summary,

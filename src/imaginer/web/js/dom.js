@@ -37,6 +37,19 @@ export function clear(el) {
   return el;
 }
 
+/** Rebuild root with build(), keeping focus (and the caret) on the field with the same data-key. */
+export function keepFocus(root, build) {
+  const active = document.activeElement;
+  const key = root.contains(active) ? active?.dataset?.key : null;
+  const caret = key && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;
+  build();
+  if (!key) return;
+  const el = root.querySelector(`[data-key="${CSS.escape(key)}"]`);
+  if (!el) return;
+  el.focus({ preventScroll: true });
+  if (caret) try { el.setSelectionRange(...caret); } catch { /* not a text field */ }
+}
+
 /** The four "+" registration marks a .blueprint frame wears. */
 export const corners = () => ['tl', 'tr', 'bl', 'br'].map((c) => h(`i.corner.${c}`));
 

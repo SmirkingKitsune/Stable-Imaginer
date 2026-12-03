@@ -6,7 +6,8 @@ with the token they were issued. All of it answers 404 while linking is off.
 """
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
@@ -176,11 +177,12 @@ async def peer_images(
     return _stream(container.peers.images(name, body))
 
 
-def _stream(events: AsyncIterator[tuple[str, dict[str, Any]]]) -> EventSourceResponse:
+def _stream(events: AsyncGenerator[tuple[str, dict[str, Any]]]) -> EventSourceResponse:
     async def guarded() -> AsyncIterator[ServerSentEvent]:
         try:
-            async for event, data in events:
-                yield ServerSentEvent(event=event, data=json.dumps(data))
+            async with aclosing(events):
+                async for event, data in events:
+                    yield ServerSentEvent(event=event, data=json.dumps(data))
         except ImaginerError as exc:
             yield ServerSentEvent(event="error", data=json.dumps(_problem(exc)))
         except Exception:

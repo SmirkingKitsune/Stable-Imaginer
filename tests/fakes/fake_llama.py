@@ -36,6 +36,7 @@ class Script:
     cut_off: bool = False  # close the stream after the deltas, without finishing it
     delay_s: float = 0.0  # between chunks
     hold: threading.Event | None = None  # after the first chunk, wait until set
+    hold_before_finish: threading.Event | None = None
 
 
 @dataclass
@@ -221,6 +222,8 @@ class FakeLlama:
             return
         if script.cut_off:
             return
+        if script.hold_before_finish is not None:
+            await asyncio.to_thread(script.hold_before_finish.wait, 30)
         final = _chunk({}, script.finish_reason)
         final["usage"] = {
             "prompt_tokens": 12,

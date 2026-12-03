@@ -10,7 +10,7 @@ import asyncio
 import base64
 import contextlib
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any, Literal
 
 from fastapi.encoders import jsonable_encoder
@@ -24,6 +24,7 @@ from imaginer.backends.base import (
     GenRequest,
     ImageInput,
     ImageResult,
+    closing_chat_stream,
 )
 from imaginer.backends.registry import BackendRegistry
 from imaginer.core.config import (
@@ -214,9 +215,10 @@ class PeerEngines:
 
     # --- requests ------------------------------------------------------------------------
 
-    async def chat(self, name: str, body: dto.PeerChatRequest) -> AsyncIterator[Event]:
-        async for state in self._ensure_ready(name):
-            yield "status", state
+    async def chat(self, name: str, body: dto.PeerChatRequest) -> AsyncGenerator[Event]:
+        async with self._registry.chat_request(name):
+            async for state in self._ensure_ready(name):
+                yield "status", state
         lease = await self._registry.chat_backend(name)
         try:
             request = ChatRequest(
@@ -225,13 +227,14 @@ class PeerEngines:
                 tool_choice=body.tool_choice,
                 params=body.params,
             )
-            async for delta in lease.backend.chat_stream(request):
-                yield "delta", _delta(delta)
+            async with closing_chat_stream(lease.backend, request) as stream:
+                async for delta in stream:
+                    yield "delta", _delta(delta)
         finally:
             lease.release()
         yield "done", {}
 
-    async def images(self, name: str, body: dto.PeerImageRequest) -> AsyncIterator[Event]:
+    async def images(self, name: str, body: dto.PeerImageRequest) -> AsyncGenerator[Event]:
         if body.op == "edit" and not body.images:
             raise InvalidRequestError("edit needs at least one input image")
         require: set[Capability] = set()

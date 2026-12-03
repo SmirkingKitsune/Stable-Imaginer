@@ -5,6 +5,7 @@ behind them is configuration.
 """
 
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
@@ -167,6 +168,19 @@ class LLMBackend(Protocol):
         ...
 
     async def aclose(self) -> None: ...
+
+
+@asynccontextmanager
+async def closing_chat_stream(
+    backend: LLMBackend, request: ChatRequest
+) -> AsyncIterator[AsyncIterator[ChatDelta]]:
+    """Close the engine response even if the consumer is cancelled while handling a delta."""
+    stream = backend.chat_stream(request)
+    try:
+        yield stream
+    finally:
+        if (close := getattr(stream, "aclose", None)) is not None:
+            await close()
 
 
 class ImageBackend(Protocol):

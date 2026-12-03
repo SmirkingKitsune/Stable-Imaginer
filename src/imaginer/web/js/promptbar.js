@@ -12,7 +12,7 @@ import { append, corners, h, icon, clear } from './dom.js';
 import { ASPECTS, loraName, lorasWord } from './format.js';
 import { loraItems, loraText, mentionEditor, uploadRef } from './mentions.js';
 import {
-  addLibraryToDraft, clearDraft, connection, defaultBackend, draft, editInfo, imageBackends, imageEngine, imageLoras, imagePreset,
+  addLibraryToDraft, connection, defaultBackend, draft, editInfo, imageBackends, imageEngine, imageLoras, imagePreset,
   libraryLora, loadLoras, loraLibrary, on, options, requestOptions, runsRefsCard, setOption, takeQueuedLoras,
 } from './store.js';
 
@@ -44,13 +44,14 @@ const MODES = {
  * field (design 2a), the draft's text alone; it opens the conversation on focus, so it
  * carries none of the bar's controls. */
 export function promptBar({
-  draftKey, placeholder, onSubmit, onStop, isBusy = () => false, onFocus, pending = () => [], compact = false,
+  draftKey, placeholder, onSubmit, onStop, isBusy = () => false, canSubmit = () => true,
+  onFocus, pending = () => [], compact = false,
 }) {
   const d = draft(draftKey);
   let basePlaceholder = placeholder;
   let trayOpen = false;
-  let sending = false;
-  let error = null;
+  let trayRefreshPending = false;
+  let closeLibraryPicker = null;
 
   const fileInput = h('input', {
     type: 'file', accept: 'image/*', multiple: true, hidden: true,
@@ -232,7 +233,17 @@ export function promptBar({
 
   function renderTray() {
     tray.hidden = !trayOpen;
-    if (!trayOpen) return;
+    if (!trayOpen) {
+      trayRefreshPending = false;
+      return;
+    }
+    const active = document.activeElement;
+    if (tray.contains(active) && active.matches('input')) {
+      // Removing an active input can fire change and commit an unfinished edit.
+      trayRefreshPending = true;
+      return;
+    }
+    trayRefreshPending = false;
     clear(tray).append(...corners());
 
     const aspects = h('div.tray-opts',
@@ -347,7 +358,7 @@ export function promptBar({
       h('span.tray-hint', cfgDefaults.join(' · ') || 'engine default'));
 
     const negInput = h('input.seed-input.text', {
-      type: 'text', value: options.negative, placeholder: 'blurry, text, watermark', maxLength: 2000,
+      type: 'text', value: options.negative, placeholder: 'blurry, text, watermark',
       'aria-label': 'Negative prompt',
       oninput: () => setOption({ negative: negInput.value }, { quiet: true }),
       onchange: () => setOption({ negative: negInput.value }),
@@ -417,6 +428,13 @@ export function promptBar({
       negCell, alphaCell,
     );
   }
+
+  tray.addEventListener('focusout', (event) => {
+    if (!trayRefreshPending || tray.contains(event.relatedTarget)) return;
+    setTimeout(() => {
+      if (trayRefreshPending && tray.isConnected) renderTray();
+    });
+  });
 
   /** The backend's LoRAs (as it lists them) to add to this message's images, each with a
    * weight. Picks for LoRAs this backend doesn't list are kept for one that does. */
@@ -504,7 +522,7 @@ export function promptBar({
     // Raw mode sends the text as the prompt, so attachments alone are not enough.
     const empty = !d.text.trim() && (options.mode === 'raw' || !d.attachments.length);
     actions.append(h('button.send.blueprint', {
-      type: 'button', title: 'Send', 'aria-label': 'Send', disabled: empty || sending || down,
+      type: 'button', title: 'Send', 'aria-label': 'Send', disabled: empty || d.submitting || down || !canSubmit(),
       onclick: submit,
     }, corners(), icon('arrowUp')));
   }
@@ -514,6 +532,7 @@ export function promptBar({
   function renderError() {
     const down = connection().status === 'offline';
     if (!down) offlineDismissed = false;
+    const error = d.error ? describe(d.error) : null;
     const text = error?.text ?? (down && !offlineDismissed
       ? 'Offline. Your draft is kept, and Send works again when the connection is back.' : null);
     errorLine.hidden = !text;
@@ -522,11 +541,11 @@ export function promptBar({
     clear(errorLine).append(
       h('span', text),
       action && h('button.btn-line', {
-        type: 'button', onclick: () => { error = null; renderError(); action.onclick(); },
+        type: 'button', onclick: () => { d.clearError(); action.onclick(); },
       }, action.label),
       h('button.att-x', {
         type: 'button', title: 'Dismiss', 'aria-label': 'Dismiss',
-        onclick: () => { if (error) error = null; else offlineDismissed = true; renderError(); },
+        onclick: () => { if (d.error) d.clearError(); else offlineDismissed = true; renderError(); },
       }, icon('x', 13)),
     );
   }
@@ -589,12 +608,14 @@ export function promptBar({
       toast(`A message takes at most ${MAX_ATTACHMENTS} images`, { error: true });
       return;
     }
-    libraryPicker({
+    closeLibraryPicker?.();
+    closeLibraryPicker = libraryPicker({
       room,
       onPick: (items) => {
         addLibraryToDraft(draftKey, items, { max: d.attachments.length + room });
         editor.focusEnd();
       },
+      onClose: () => { closeLibraryPicker = null; },
     });
   }
 
@@ -627,37 +648,24 @@ export function promptBar({
   }
 
   async function submit() {
-    const text = d.text.trim();
-    if (sending || isBusy() || connection().status === 'offline') return;
-    if (!text && (options.mode === 'raw' || !d.attachments.length)) return;
-    sending = true;
-    error = null;
-    renderActions();
-    renderError();
-    try {
-      const opts = requestOptions();
-      if (maskLabel()) opts.mask = maskLabel();
-      await onSubmit({ text, attachments: [...d.attachments], options: opts, mode: options.mode, qa: options.qa });
-      clearDraft(draftKey);
-      setText('');
-      trayOpen = false;
-    } catch (err) {
-      error = describe(err);
-    } finally {
-      sending = false;
-      if (el.isConnected) render();
-    }
+    if (d.submitting || isBusy() || connection().status === 'offline' || !canSubmit()) return;
+    const opts = requestOptions();
+    const mask = maskLabel();
+    if (mask) opts.mask = mask;
+    const sent = await d.submit(onSubmit, { options: opts, mode: options.mode, qa: options.qa });
+    if (sent && trayOpen && el.isConnected) toggleTray(false);
   }
 
   const unsubscribe = [
     on('options', render), on('backends', render), on('loras', render),
     on('conn', () => { renderActions(); renderError(); }),
-    // Images put in this draft from elsewhere (the artifact library).
+    // Submission changes and images put in this draft from the artifact library.
     on(`draft:${draftKey}`, () => {
-      if (editor.text() !== d.text) setText(d.text);
+      if (editor.text() !== d.text) editor.setText(d.text);
       renderAtts();
       if (!compact) renderChips();
       renderActions();
+      renderError();
     }),
   ];
   setText(d.text);
@@ -693,7 +701,11 @@ export function promptBar({
     focus: () => editor.el.focus(),
     addFiles,
     addArtifact,
-    destroy: () => { editor.close(); unsubscribe.forEach((u) => u()); },
+    destroy() {
+      closeLibraryPicker?.();
+      editor.close();
+      unsubscribe.forEach((u) => u());
+    },
   };
 }
 

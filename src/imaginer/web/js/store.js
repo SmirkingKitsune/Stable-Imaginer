@@ -9,11 +9,16 @@
 // A conversation's messages form a tree (parent_id): edits and retried tool calls are
 // siblings. Each conversation shows one path through it, see pathOf().
 
-import { api, readEvents } from './api.js';
+import { api } from './api.js';
+import { createBackendRequests } from './backend-requests.js';
 import { announce } from './chrome.js';
 import { titleFrom } from './format.js';
+import { createGalleryPager } from './gallery-pager.js';
+import { createJobState } from './job-state.js';
 import { loraNamesIn, renameMentions, uploadRef } from './mentions.js';
 import { baseOf, linkOf, place } from './origin.js';
+import { createPromptDraft } from './prompt-draft.js';
+import { createTurn } from './turn.js';
 
 // --- topics ---------------------------------------------------------------------
 
@@ -45,43 +50,65 @@ function flush() {
   for (const topic of now) for (const fn of [...(listeners.get(topic) ?? [])]) fn();
 }
 
-// --- engines --------------------------------------------------------------------
+const deletedConversations = new Set();
+export const isConversationDeleted = (id) => deletedConversations.has(id);
+
+const galleryPager = createGalleryPager({
+  fetchPage: fetchGalleryPage,
+  includeItem: (item) => !isConversationDeleted(item.id),
+  onChange: () => emit('gallery'),
+  onPage(page, visible) {
+    for (const c of page) place(c.id, c.origin?.link_id);
+    for (const c of visible) if (c.turn_running) watchTurn(c.id);
+  },
+  onError: (error) => { if (error.status === 0) connectionLost(); },
+});
 
 export const state = {
   backends: [],
-  gallery: { items: [], sources: [], cursor: null, done: false, loading: null, loaded: false, archived: false },
+  get gallery() { return galleryPager.state; },
   convs: new Map(),
   conn: { status: 'online' }, // see connection(), below
 };
 
-// The backends shown are those of the instance the screen's conversation lives on: a turn
-// in a linked instance's conversation runs there, with its engines.
-let backendsBase = '';
+// --- engines --------------------------------------------------------------------
+
+let localLorasSig = null;
+const backendRequests = createBackendRequests({
+  onList(list, base) {
+    state.backends = list;
+    if (!base) {
+      const sig = JSON.stringify(list.map((b) => [b.name, b.model, b.available_loras]));
+      if (localLorasSig !== null && sig !== localLorasSig) loadLoras();
+      localLorasSig = sig;
+    }
+    emit('backends');
+  },
+  onError(error, base) {
+    const linkUnreachable = base && error.code === 'engine_unavailable' && error.problem?.link;
+    if (error.status === 0 || linkUnreachable) return false;
+    state.backends = [];
+    emit('backends');
+    return true;
+  },
+});
 
 /** Show the backends behind `base` ('' for this server's) from now on. */
 export function backendsFrom(base) {
-  if (base === backendsBase) return;
-  backendsBase = base;
+  if (!backendRequests.select(base)) return;
   state.backends = [];
-  loadBackends();
+  emit('backends');
+  void loadBackends();
 }
 
-let lorasSig = null; // the LoRAs the backends list: a change reloads the library
-
 export async function loadBackends() {
-  try {
-    state.backends = await api.backends(backendsBase);
-    const sig = JSON.stringify(state.backends.map((b) => [b.name, b.model, b.available_loras]));
-    if (lorasSig !== null && sig !== lorasSig && !backendsBase) loadLoras();
-    lorasSig = sig;
-    // The regular poll can find the server again after the retries ran out.
-    if (state.conn.status === 'offline' && !looping) restored();
-  } catch (err) {
-    // Unreachable: keep the last list, the status line reads "offline" meanwhile.
-    if (err.status === 0) connectionLost();
-    else state.backends = [];
+  const result = await backendRequests.load();
+  if (result?.selection !== backendRequests.selection) return;
+  if (!result.reachable) connectionLost();
+  // A poll can find the active instance again after retries ran out.
+  else if (result.loaded && state.conn.status === 'offline' && !looping) {
+    void reconnectLoop({ reachable: result.selection });
   }
-  emit('backends');
 }
 
 export const defaultBackend = (task) => state.backends.find((b) => b.default_for.includes(task));
@@ -93,7 +120,8 @@ let libraryIndex = new Map(); // `${engine}\n${path}` -> {item, use}
 let libraryLoad = null;
 
 /** Load (or reload) the library. Resolves with it; a failure keeps the last one. */
-export function loadLoras() {
+export function loadLoras({ fresh = false } = {}) {
+  if (fresh && libraryLoad) return libraryLoad.then(() => loadLoras());
   libraryLoad ??= api.loras().then((lib) => {
     library = lib;
     libraryIndex = new Map();
@@ -109,7 +137,7 @@ export const loraLibrary = () => library;
 /** What the library knows of a LoRA engine lists as path: {item, use}, or null (the
  * library isn't loaded, or the engine lives on a linked instance whose LoRAs these are). */
 export function libraryLora(engine, path) {
-  if (backendsBase) return null;
+  if (backendRequests.base) return null;
   return libraryIndex.get(`${engine}\n${path}`) ?? null;
 }
 
@@ -225,7 +253,7 @@ export const imageBackends = () => state.backends.filter((b) => b.kind === 'imag
 export function backendWork() {
   const work = new Map();
   for (const c of state.convs.values()) {
-    if (!c.turn?.running || baseOf(c.id) !== backendsBase) continue;
+    if (!c.turn?.running || baseOf(c.id) !== backendRequests.base) continue;
     const live = [...c.jobs.values()].filter((j) => j.status === 'running' || j.status === 'queued');
     for (const j of live) {
       if (work.get(j.backend)?.word === 'generating') continue;
@@ -282,9 +310,10 @@ export function reconnectNow() {
   }
 }
 
-async function reconnectLoop() {
+async function reconnectLoop({ reachable = null } = {}) {
   looping = true;
   try {
+    if (reachable && await restored(reachable)) return;
     for (let i = 0; i < BACKOFF_S.length; i += 1) {
       setConn({ status: 'reconnecting', attempt: i + 1, nextAt: Date.now() + BACKOFF_S[i] * 1000 });
       await new Promise((resolve) => {
@@ -293,13 +322,8 @@ async function reconnectLoop() {
       });
       wake = null;
       setConn({ nextAt: null });
-      try {
-        state.backends = await api.backends();
-      } catch (err) {
-        if (err.status === 0) continue;
-      }
-      await restored();
-      return;
+      const probe = await backendRequests.probe();
+      if (probe.reachable && await restored(probe.selection)) return;
     }
     setConn({ status: 'offline', nextAt: null, gaveUpAt: Date.now() });
   } finally {
@@ -308,39 +332,31 @@ async function reconnectLoop() {
   }
 }
 
-async function restored() {
+async function restored(selection) {
+  if (selection !== backendRequests.selection) return false;
   const from = state.conn.lastEventId ?? null;
   setConn({ status: 'restored', resumedFrom: from, caughtUp: 0, at: Date.now() });
-  const queued = [...resumeQueue];
-  resumeQueue.clear();
-  for (const id of queued) {
-    const c = state.convs.get(id);
-    if (!c?.turn?.running) continue;
-    const turn = await api.turn(id).catch(() => null);
-    if (turn?.running) attach(c, c.turn.lastEventId, { counting: true });
-    else {
-      finish(c, c.turn.ctrl);
-      refresh(c);
-    }
-  }
-  loadGallery({ fresh: true });
+  await Promise.all([...resumeQueue].map((id) => state.convs.get(id)?.turn.resume()));
+  if (selection !== backendRequests.selection || resumeQueue.size) return false;
+  void loadGallery({ fresh: true });
   const at = state.conn.at;
-  setTimeout(() => { if (state.conn.at === at) setConn({ status: 'online' }); }, RESTORED_MS);
+  setTimeout(() => {
+    if (state.conn.status === 'restored' && state.conn.at === at) setConn({ status: 'online' });
+  }, RESTORED_MS);
+  return true;
 }
 
 /** Throw away what is loaded for a conversation and read it again from the server. */
 export async function reloadConversation(id) {
   const c = state.convs.get(id);
   if (c) {
-    c.turn?.ctrl.abort();
-    c.turn = null;
+    c.turn.reset();
     c.loaded = false;
     c.messages.clear();
     c.artifacts.clear();
     c.jobs.clear();
     c.rev += 1;
   }
-  resumeQueue.delete(id);
   try {
     await ensureLoaded(id);
     if (state.conn.status === 'offline' && !resumeQueue.size) setConn({ status: 'online' });
@@ -352,45 +368,20 @@ export async function reloadConversation(id) {
 
 // --- gallery --------------------------------------------------------------------
 
-export function setArchived(archived) {
-  if (state.gallery.archived === archived) return;
-  state.gallery = { items: [], sources: [], cursor: null, done: false, loading: null, loaded: false, archived };
-  emit('gallery');
-}
+export const { setArchived, load: loadGallery } = galleryPager;
 
-/** Load the next page, or (fresh) reload the first page and keep what follows. */
-export function loadGallery({ fresh = false } = {}) {
-  const g = state.gallery;
-  if (g.loading) return g.loading;
-  if (!fresh && g.done) return Promise.resolve();
-  const view = g;
-  g.loading = (async () => {
-    try {
-      const page = await api.gallery({ cursor: fresh ? null : g.cursor, archived: g.archived });
-      if (state.gallery !== view) return;
-      for (const c of page.items) place(c.id, c.origin?.link_id);
-      if (fresh || !g.loaded) g.sources = page.sources;
-      const items = g.archived ? page.items.filter((c) => c.archived_at) : page.items;
-      if (fresh) {
-        const seen = new Set(items.map((c) => c.id));
-        g.items = [...items, ...g.items.filter((c) => !seen.has(c.id))];
-        if (!g.loaded) [g.cursor, g.done] = [page.next_cursor, !page.next_cursor];
-      } else {
-        const seen = new Set(g.items.map((c) => c.id));
-        g.items.push(...items.filter((c) => !seen.has(c.id)));
-        [g.cursor, g.done] = [page.next_cursor, !page.next_cursor];
-      }
-      g.loaded = true;
-      for (const c of items) if (c.turn_running) watchTurn(c.id);
-    } catch (err) {
-      if (err.status === 0) connectionLost();
-      else throw err;
-    } finally {
-      g.loading = null;
-      emit('gallery');
-    }
-  })();
-  return g.loading;
+async function fetchGalleryPage(options) {
+  const revision = ++metadataRevision;
+  const page = await api.gallery(options);
+  if (options.signal.aborted) return page;
+  const items = page.items.map((summary) => {
+    const { id, title, created_at, updated_at, archived_at, metadata } = summary;
+    const c = state.convs.get(id);
+    if (!c) return summary;
+    const info = applyConversationInfo(c, { id, title, created_at, updated_at, archived_at, metadata }, revision);
+    return { ...summary, ...info };
+  });
+  return { ...page, items };
 }
 
 function patchGalleryItem(id, fn) {
@@ -402,26 +393,67 @@ function patchGalleryItem(id, fn) {
 }
 
 function forgetGalleryItem(id) {
+  if (!state.gallery.items.some((item) => item.id === id)) return;
   state.gallery.items = state.gallery.items.filter((c) => c.id !== id);
   emit('gallery');
 }
 
 // --- conversations --------------------------------------------------------------
 
+let metadataRevision = 0;
+
+/** Publish one metadata snapshot to the chat and any loaded gallery tile. */
+function applyConversationInfo(c, info, revision) {
+  if (state.convs.get(c.id) !== c || revision < c.infoRevision) return c.info;
+  c.infoRevision = revision;
+  c.info = info;
+  if (Boolean(info.archived_at) === state.gallery.archived) {
+    patchGalleryItem(c.id, (item) => Object.assign(item, info));
+  } else {
+    forgetGalleryItem(c.id);
+  }
+  emit(`conv:${c.id}`);
+  return info;
+}
+
 function conv(id) {
   let c = state.convs.get(id);
   if (!c) {
+    const jobState = createJobState({
+      requestCancel: (jobId) => api.cancelJob(jobId, id),
+      onCancelChange: (updated) => {
+        emit(`conv:${id}`);
+        if (updated) emit('turns');
+      },
+    });
     c = {
-      id, info: null, messages: new Map(), artifacts: new Map(), jobs: new Map(),
+      id, info: null, infoRevision: 0, infoWrites: Promise.resolve(),
+      messages: new Map(), artifacts: new Map(), jobs: jobState.items, jobState,
+      attachmentUploads: new WeakMap(),
       lineage: new Map(), loading: null, loaded: false, missing: false,
-      turn: null, // {running, lastEventId, ctrl, follow}
       error: null, // the last turn's error event, if it failed
       branches: [], // from the server: names, counts, forks
       sel: null, // the message whose newest branch is shown; null = the latest branch
+      branchSelection: 0, // explicit selections, independent of the turn's automatic selection
       rev: 0, // bumped when messages are added or replaced, for the tree cache
       tree: null,
       branchesLoading: null, branchesStale: false,
     };
+    c.turn = createTurn(id, {
+      onStart: () => { c.error = null; },
+      onChange: () => {
+        if (!c.turn.waiting) resumeQueue.delete(id);
+        emit(`conv:${id}`, 'turns');
+      },
+      onEvent: (type, data, selectBranch) => applyTurnEvent(c, type, data, selectBranch),
+      onReplay: () => {
+        if (state.conn.status !== 'restored') return;
+        state.conn = { ...state.conn, caughtUp: (state.conn.caughtUp ?? 0) + 1 };
+        emit('conn');
+      },
+      onDisconnect: () => connectionLost(c),
+      onFinish: (terminal, isCurrent) => finishTurn(c, terminal, isCurrent),
+    });
     state.convs.set(id, c);
   }
   return c;
@@ -434,21 +466,23 @@ export function ensureLoaded(id) {
   const c = conv(id);
   if (c.loaded) return Promise.resolve(c);
   if (c.loading) return c.loading;
+  const revision = ++metadataRevision;
+  const observedJobs = c.jobState.observe();
   c.loading = (async () => {
     try {
       const [info, messages, artifacts, jobs, turn, branches] = await Promise.all([
         api.conversation(id), api.messages(id), api.artifacts(id), api.jobs(id), api.turn(id),
         api.branches(id),
       ]);
-      c.info = info;
+      applyConversationInfo(c, info, revision);
       c.branches = branches;
       for (const m of messages) if (!c.messages.has(m.id) || !c.turn?.running) c.messages.set(m.id, m);
       c.rev += 1;
       for (const a of artifacts) c.artifacts.set(a.id, a);
-      for (const j of jobs) if (!c.jobs.has(j.id) || !c.turn?.running) c.jobs.set(j.id, j);
+      c.jobState.applySnapshot(jobs, observedJobs);
       c.loaded = true;
-      // Replay the running turn from its start on top of this snapshot.
-      if (turn?.running) attach(c, 0);
+      // A gallery watcher may already be applying events while this snapshot is fetched.
+      if (turn?.running) c.turn.watch();
       return c;
     } catch (err) {
       if (err.status === 404) c.missing = true;
@@ -513,6 +547,7 @@ export function siblingsOf(c, m) {
 /** Show the newest branch through this message. */
 export function select(c, messageId) {
   c.sel = messageId;
+  c.branchSelection += 1;
   emit(`conv:${c.id}`);
 }
 
@@ -554,32 +589,44 @@ function loadBranches(c) {
   });
 }
 
-export async function lineageOf(c, artifactId) {
-  if (!c.lineage.has(artifactId)) {
-    c.lineage.set(artifactId, api.lineage(artifactId, c.id).catch(() => null));
-  }
-  return c.lineage.get(artifactId);
+export function lineageOf(c, artifactId) {
+  const cached = c.lineage.get(artifactId);
+  if (cached) return cached;
+
+  const request = api.lineage(artifactId, c.id).catch(() => {
+    if (c.lineage.get(artifactId) === request) c.lineage.delete(artifactId);
+    return null;
+  });
+  c.lineage.set(artifactId, request);
+  return request;
 }
 
-export async function rename(id, title) {
-  const info = await api.updateConversation(id, { title: title || null });
-  conv(id).info = info;
-  patchGalleryItem(id, (item) => { item.title = info.title; });
-  emit(`conv:${id}`);
+function updateConversationInfo(id, patch) {
+  const c = conv(id);
+  const saved = c.infoWrites.then(async () => {
+    const info = await api.updateConversation(id, patch);
+    // A successful write supersedes every read that started before it finished.
+    applyConversationInfo(c, info, ++metadataRevision);
+  });
+  c.infoWrites = saved.catch(() => {});
+  return saved;
 }
 
-export async function setArchivedFlag(id, archived) {
-  const info = await api.updateConversation(id, { archived });
-  conv(id).info = info;
-  if (archived !== state.gallery.archived) forgetGalleryItem(id);
-  emit(`conv:${id}`);
+export const rename = (id, title) => updateConversationInfo(id, { title: title || null });
+
+export const setArchivedFlag = (id, archived) => updateConversationInfo(id, { archived });
+
+function discardConversation(id) {
+  state.convs.get(id)?.turn.reset();
+  state.convs.delete(id);
+  forgetGalleryItem(id);
 }
 
 export async function remove(id) {
   await api.deleteConversation(id);
-  state.convs.get(id)?.turn?.ctrl.abort();
-  state.convs.delete(id);
-  forgetGalleryItem(id);
+  deletedConversations.add(id);
+  discardConversation(id);
+  emit('gallery'); // Search may be showing a result that was never in the gallery list.
 }
 
 // --- turns ----------------------------------------------------------------------
@@ -602,26 +649,42 @@ function jobProgress(job) {
   return Math.min(1, ((p.image ?? 1) - 1 + p.step / p.total_steps) / (p.images ?? 1));
 }
 
+/** A draft retains the same attachment objects when a message is refused. */
+async function artifactForAttachment(c, attachment) {
+  if (attachment.artifact) return attachment.artifact;
+  const link = linkOf(c.id);
+  const saved = c.attachmentUploads.get(attachment);
+  const cached = saved?.link === link ? c.artifacts.get(saved.id) : null;
+  if (cached) return cached;
+
+  const artifact = attachment.library
+    ? await api.importImage(c.id, attachment.library.ref, link)
+    : await api.upload(c.id, attachment.file);
+  c.attachmentUploads.set(attachment, { link, id: artifact.id });
+  return artifact;
+}
+
 /**
  * Send a message: create the conversation first if there is none (cid = null), upload
  * new files, then start the turn. Resolves with the conversation id once the server has
  * accepted the turn; the turn then streams in the background. A brand-new conversation
  * whose first message is refused is deleted again, so a failed send leaves nothing behind.
- * The message continues the branch shown, or with editOf replaces that message on a new one.
+ * The message continues the branch shown when Send starts, or with editOf replaces that message.
  * mode and qa (the prompt mode and the quality check) are sent as given; null leaves them
  * to the server's defaults.
  */
 export async function send(cid, { text, attachments, options, mode = null, qa = null, editOf = null }) {
   const fresh = !cid;
-  const c = fresh ? adopt(await api.createConversation(titleFrom(loraNamesIn(text)))) : await ensureLoaded(cid);
+  const open = fresh ? null : getConv(cid);
+  const c = fresh ? adopt(await api.createConversation(titleFrom(loraNamesIn(text))))
+    : open?.loaded ? open : await ensureLoaded(cid);
+  const parentId = editOf ? null : leafOf(c)?.id;
+  const branchSelection = c.branchSelection;
   try {
     const ids = [];
     const labelled = new Map(); // an upload's (or library image's) "@name" -> the label it got
     for (const att of attachments) {
-      const artifact = att.artifact
-        ?? (att.library
-          ? await api.importImage(c.id, att.library.ref, linkOf(c.id))
-          : await api.upload(c.id, att.file));
+      const artifact = await artifactForAttachment(c, att);
       c.artifacts.set(artifact.id, artifact);
       if (!ids.includes(artifact.id)) ids.push(artifact.id); // an import can be one it has
       if (att.ref && att.ref !== artifact.label) labelled.set(att.ref, artifact.label);
@@ -632,130 +695,96 @@ export async function send(cid, { text, attachments, options, mode = null, qa = 
     if (mode && mode !== 'chat') body.mode = mode;
     if (qa != null) body.qa = qa;
     if (editOf) body.edit_of = editOf;
-    else if (leafOf(c)) body.parent_id = leafOf(c).id;
-    await start(c, (signal) => api.postMessage(c.id, body, signal));
+    else if (parentId) body.parent_id = parentId;
+    await c.turn.start((signal) => api.postMessage(c.id, body, signal), () => c.branchSelection === branchSelection);
   } catch (err) {
     if (fresh) {
-      state.convs.delete(c.id);
-      forgetGalleryItem(c.id);
-      api.deleteConversation(c.id).catch(() => {});
+      discardConversation(c.id);
+      void remove(c.id).catch(() => {});
     }
     throw err;
   }
   return c.id;
 }
 
+const pendingAgentChats = new Set();
+
+export const agentChatPending = (id) => pendingAgentChats.has(id);
+
+export async function createAgentChat(id) {
+  if (pendingAgentChats.has(id)) return null;
+  pendingAgentChats.add(id);
+  emit(`agent-chat:${id}`);
+  try {
+    return adopt(await api.createConversationWith(null, id)).id;
+  } finally {
+    pendingAgentChats.delete(id);
+    emit(`agent-chat:${id}`);
+  }
+}
+
 function adopt(info) {
   const c = conv(info.id);
-  c.info = info;
+  applyConversationInfo(c, info, ++metadataRevision);
   c.loaded = true;
-  if (!state.gallery.archived) {
+  if (!state.gallery.archived && !state.gallery.items.some((item) => item.id === c.id)) {
     state.gallery.items.unshift({ ...info, image_count: 0, cover: null, turn_running: false });
     emit('gallery');
   }
   return c;
 }
 
-/** Run a tool call again (toolMessageId is its result); the new attempt is shown. */
-export async function retry(cid, toolMessageId) {
-  const c = await ensureLoaded(cid);
-  await start(c, (signal) => api.retry(c.id, toolMessageId, signal));
-}
-
-async function start(c, open) {
-  const ctrl = new AbortController();
-  const resp = await open(ctrl.signal);
-  c.error = null;
-  // follow: show the branch of the turn's first message (the new user message or attempt).
-  c.turn = { running: true, lastEventId: 0, ctrl, follow: true };
-  emit(`conv:${c.id}`, 'turns');
-  follow(c, resp);
+/** Retry a tool result and follow the new attempt while the original selection still owns it. */
+export function retry(c, toolMessageId, canFollow = () => true) {
+  const branchSelection = c.branchSelection;
+  return c.turn.start((signal) => api.retry(c.id, toolMessageId, signal),
+    () => c.branchSelection === branchSelection && canFollow());
 }
 
 /** Watch a turn started elsewhere (another tab, before a reload) for gallery progress. */
 export function watchTurn(id) {
-  const c = conv(id);
-  if (!c.turn?.running) attach(c, 0);
-}
-
-/** Follow a running turn from after its event `after`. counting: a resume after an outage,
- * whose replayed events are counted for the "caught up" note. */
-async function attach(c, after, { counting = false } = {}) {
-  c.turn?.ctrl.abort();
-  const ctrl = new AbortController();
-  c.turn = { running: true, lastEventId: after, lastEventAt: Date.now(), ctrl, counting };
-  emit(`conv:${c.id}`, 'turns');
-  try {
-    follow(c, await api.attachTurn(c.id, after, ctrl.signal));
-  } catch (err) {
-    if (err.name === 'AbortError') return;
-    if (err.status === 0) connectionLost(c);
-    else finish(c, ctrl);
-  }
-}
-
-async function follow(c, resp) {
-  const { ctrl } = c.turn;
-  try {
-    await readEvents(resp, (type, id, data) => {
-      if (c.turn?.ctrl !== ctrl) return;
-      if (id != null) {
-        c.turn.lastEventId = id;
-        c.turn.lastEventAt = Date.now();
-      }
-      if (c.turn.counting && state.conn.status === 'restored') {
-        state.conn = { ...state.conn, caughtUp: (state.conn.caughtUp ?? 0) + 1 };
-        emit('conn');
-      }
-      apply(c, type, data);
-    });
-  } catch (err) {
-    if (err.name === 'AbortError') return;
-  }
-  if (c.turn?.ctrl !== ctrl || !c.turn.running) return;
-  // The stream dropped before the turn ended: pick it up where it stopped, if it still runs.
-  let turn;
-  try {
-    turn = await api.turn(c.id);
-  } catch (err) {
-    if (err.status === 0) {
-      connectionLost(c);
-      return;
-    }
-    turn = null;
-  }
-  if (turn?.running) attach(c, c.turn.lastEventId);
-  else {
-    finish(c, ctrl);
-    refresh(c);
-  }
+  conv(id).turn.watch();
 }
 
 /** The turn's stream is down and waiting for the connection to come back. */
 export const stale = (id) => resumeQueue.has(id) && offline();
 
-function finish(c, ctrl) {
-  if (c.turn?.ctrl !== ctrl) return;
-  c.turn.running = false;
-  emit(`conv:${c.id}`, 'turns');
-}
-
-async function refresh(c) {
+async function refreshTurn(c, isCurrent) {
   try {
+    const observedJobs = c.jobState.observe();
     const [messages, artifacts, jobs] = await Promise.all([
       api.messages(c.id), api.artifacts(c.id), api.jobs(c.id),
     ]);
+    if (!isCurrent()) return;
     for (const m of messages) c.messages.set(m.id, m);
     c.rev += 1;
     loadBranches(c);
     for (const a of artifacts) c.artifacts.set(a.id, a);
-    for (const j of jobs) c.jobs.set(j.id, j);
-  } finally {
+    c.jobState.applySnapshot(jobs, observedJobs);
     emit(`conv:${c.id}`);
+  } catch {
+    // A later reload can reconcile the snapshot if the server went away again.
   }
 }
 
-function apply(c, type, data) {
+function finishTurn(c, terminal, isCurrent) {
+  if (terminal) {
+    if (terminal.type === 'error') c.error = terminal.data;
+    loadBranches(c);
+  } else {
+    void refreshTurn(c, isCurrent);
+  }
+  // Its agent may have a new portrait, and has one more turn.
+  if (!baseOf(c.id)) loadAgents();
+  patchGalleryItem(c.id, (item) => { item.turn_running = false; });
+  const revision = ++metadataRevision;
+  api.conversation(c.id).then((info) => {
+    if (isCurrent()) applyConversationInfo(c, info, revision);
+  }, () => {});
+}
+
+function applyTurnEvent(c, type, data, selectBranch) {
+  let selected = false;
   switch (type) {
     case 'message': {
       const m = { ...data.message };
@@ -766,9 +795,9 @@ function apply(c, type, data) {
       const isNew = !c.messages.has(m.id);
       c.messages.set(m.id, m);
       c.rev += 1;
-      if (isNew && c.turn?.follow) {
-        c.turn.follow = false;
+      if (isNew && selectBranch) {
         c.sel = m.id;
+        selected = true;
       }
       loadBranches(c);
       break;
@@ -782,7 +811,7 @@ function apply(c, type, data) {
     }
     case 'job_update': {
       const before = c.jobs.get(data.job.id)?.status;
-      c.jobs.set(data.job.id, data.job);
+      if (!c.jobState.apply(data.job)) break;
       if (data.job.status === 'succeeded' && before && before !== 'succeeded') {
         announce(`${data.job.outputs.length === 1 ? 'Image' : `${data.job.outputs.length} images`} ready`);
       }
@@ -802,51 +831,27 @@ function apply(c, type, data) {
       loadBranches(c);
       break;
     }
-    case 'done':
-    case 'error':
-      if (type === 'error') c.error = data;
-      c.turn.running = false;
-      emit('turns');
-      loadBranches(c);
-      // Its agent may have a new portrait, and has one more turn.
-      if (!baseOf(c.id)) loadAgents();
-      api.conversation(c.id).then((info) => {
-        c.info = info;
-        patchGalleryItem(c.id, (item) => Object.assign(item, info, { turn_running: false }));
-        emit(`conv:${c.id}`);
-      }, () => {});
-      break;
     default:
       break;
   }
   emit(`conv:${c.id}`);
+  return selected;
 }
 
 export async function stop(id) {
   await api.cancelTurn(id);
 }
 
-export async function cancelJob(c, jobId) {
-  const job = await api.cancelJob(jobId, c.id);
-  c.jobs.set(job.id, job);
-  emit(`conv:${c.id}`);
-}
+export const cancelJob = (c, jobId) => c.jobState.cancel(jobId);
+export const isJobCancelling = (c, jobId) => c.jobState.isCancelling(jobId);
 
 // --- drafts and quick options ---------------------------------------------------
 
 const drafts = new Map(); // conversation id, or 'new' for the gallery bar
 
 export function draft(key) {
-  if (!drafts.has(key)) drafts.set(key, { text: '', attachments: [] });
+  if (!drafts.has(key)) drafts.set(key, createPromptDraft(() => emit(`draft:${key}`)));
   return drafts.get(key);
-}
-
-/** Empty a draft in place: an open bar keeps editing the same object. */
-export function clearDraft(key) {
-  const d = draft(key);
-  for (const att of d.attachments) if (att.preview) URL.revokeObjectURL(att.preview);
-  d.text = '';
-  d.attachments.length = 0;
 }
 
 const OPTIONS_KEY = 'imaginer.imageOptions';

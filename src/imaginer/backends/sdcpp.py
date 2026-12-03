@@ -86,6 +86,7 @@ log = get_logger(__name__)
 
 HEALTH_TIMEOUT_S = 5.0
 CANCEL_TIMEOUT_S = 5.0
+RECOVERY_CANCEL_TIMEOUT_S = 30.0
 SUPPORTED: frozenset[Capability] = frozenset(
     {Capability.T2I, Capability.EDIT, Capability.MULTI_REF, Capability.RGBA, Capability.LORA}
 )
@@ -230,6 +231,12 @@ class FailureReporter(Protocol):
     ) -> EngineReport | None: ...
 
 
+type VramRecovery = Callable[
+    [str, ImaginerError, datetime, Callable[[], Awaitable[BackendHealth]]],
+    contextlib.AbstractAsyncContextManager[bool],
+]
+
+
 # What the engine (or reaching it) can fail with: these get its process's report.
 ENGINE_ERRORS = (EngineError, EngineUnavailableError, EngineTimeoutError)
 
@@ -286,6 +293,7 @@ class SdCppBackend:
 
     lora_words: WordsSource | None = None  # the LoRA library's trigger words, if it has any
     reporter: FailureReporter | None = None  # what its process showed, if started here
+    vram_recovery: VramRecovery | None = None
 
     def __init__(
         self,
@@ -629,8 +637,17 @@ class SdCppBackend:
         # Hashed while the image is made.
         hashing = asyncio.ensure_future(with_sha256(folder, params.get("loras", [])))
         try:
-            async with self._explaining(since, "while it made the image"):
-                results = await self._follow(req, params, body, hashing)
+            try:
+                async with self._explaining(since, "while it made the image"):
+                    results = await self._follow(req, params, body, hashing)
+            except ENGINE_ERRORS as exc:
+                if self.vram_recovery is None:
+                    raise
+                async with self.vram_recovery(self.name, exc, since, self.probe) as retry:
+                    if not retry:
+                        raise
+                    async with self._explaining(utcnow(), "during the VRAM recovery retry"):
+                        results = await self._follow(req, params, body, hashing, recovering=True)
         finally:
             hashing.cancel()
         await label.drop()  # polling saw none of its steps
@@ -692,8 +709,10 @@ class SdCppBackend:
         params: dict[str, Any],
         body: dict[str, Any],
         hashing: asyncio.Future[list[dict[str, Any]]],
+        *,
+        recovering: bool = False,
     ) -> list[ImageResult]:
-        job_id = await self._submit(body)
+        job_id = await self._submit(body, recovering=recovering)
         log.info("sdcpp.submitted", backend=self.name, engine_job_id=job_id, seed=req.seed)
         last_step = -1
         terminal = False
@@ -721,16 +740,17 @@ class SdCppBackend:
                         f"{self.name} job {status}: {error.get('message') or error.get('code')}",
                         backend=self.name,
                         engine_job_id=job_id,
+                        engine_job_status=status,
                     )
         except (Exception, asyncio.CancelledError):
             # Abandoning polling must free the GPU too. Preserve the original failure
             # if the best-effort cancellation cannot reach the engine.
             if not terminal:
                 with contextlib.suppress(Exception):
-                    await asyncio.shield(self._cancel_remote(job_id))
+                    await asyncio.shield(self._cancel_remote(job_id, wait=recovering))
             raise
 
-    async def _submit(self, body: dict[str, Any]) -> str:
+    async def _submit(self, body: dict[str, Any], *, recovering: bool = False) -> str:
         """Submit a job. If we are cancelled while the request is in flight, the engine may
         already have queued it: wait briefly for its id and cancel it, so no orphan runs."""
         submit = asyncio.ensure_future(self._transport.post_json("/sdcpp/v1/img_gen", body))
@@ -739,20 +759,32 @@ class SdCppBackend:
         except asyncio.CancelledError:
             with contextlib.suppress(Exception):
                 late = await asyncio.wait_for(submit, CANCEL_TIMEOUT_S)
-                await self._cancel_remote(str(late["id"]))
+                await self._cancel_remote(str(late["id"]), wait=recovering)
             raise
         return str(submitted["id"])
 
-    async def _cancel_remote(self, job_id: str) -> None:
+    async def _cancel_remote(self, job_id: str, *, wait: bool = False) -> None:
+        path = f"/sdcpp/v1/jobs/{job_id}"
         with contextlib.suppress(ImaginerError):
-            await self._transport.request(
+            response = await self._transport.request(
                 "POST",
-                f"/sdcpp/v1/jobs/{job_id}/cancel",
+                f"{path}/cancel",
                 timeout_s=CANCEL_TIMEOUT_S,
                 attempts=1,
                 accept_status=frozenset({404, 409, 410}),
             )
             log.info("sdcpp.cancelled", backend=self.name, engine_job_id=job_id)
+            if not wait or not response.is_success:
+                return
+            try:
+                async with asyncio.timeout(RECOVERY_CANCEL_TIMEOUT_S):
+                    while True:
+                        job = await self._transport.get_json(path, attempts=1)
+                        if job.get("status") in ("completed", "failed", "cancelled"):
+                            return
+                        await asyncio.sleep(self._config.poll_interval_s)
+            except TimeoutError:
+                log.warning("sdcpp.cancel_unconfirmed", backend=self.name, engine_job_id=job_id)
 
     async def _results(
         self, job: dict[str, Any], req: GenRequest, params: dict[str, Any], job_id: str
